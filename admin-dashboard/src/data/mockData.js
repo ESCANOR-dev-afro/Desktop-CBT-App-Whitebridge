@@ -44,6 +44,7 @@ const junior20List = buildCurriculum(
     'Nigeria History',
     'ICT',
     'Citizenship and Heritage Studies',
+    'Fine Arts',
   ],
   'jss',
   'Junior Core'
@@ -64,7 +65,7 @@ const scienceList = buildCurriculum(
     'Geography',
     'Civic Education',
     'Agricultural Science',
-    'Horticulture and crop production',
+    'Horticulture and Crop Production',
     'Computer hardware and GSM repair',
     'Catering craft',
   ],
@@ -88,6 +89,7 @@ const commercialList = buildCurriculum(
     'Marketing',
     'Catering craft',
     'Computer hardware and GSM repair',
+    'Horticulture and Crop Production',
   ],
   'com',
   'Commercial'
@@ -108,6 +110,7 @@ const artsList = buildCurriculum(
     'Civic Education',
     'Catering craft',
     'Computer hardware and GSM repair',
+    'Horticulture and Crop Production',
   ],
   'art',
   'Arts'

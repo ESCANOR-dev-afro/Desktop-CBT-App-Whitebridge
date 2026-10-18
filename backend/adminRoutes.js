@@ -130,6 +130,8 @@ function normalizeSubjectName(rawSubject) {
     if (lower === 'history' || lower === 'nigerian history' || lower === 'nigeria history') return 'Nigeria History';
     if (lower === 'citizenship and heritage studies' || lower === 'citizenship and heritage' || lower === 'citizenship & heritage studies' || lower === 'chs' || lower === 'citizenship studies') return 'Citizenship and Heritage Studies';
     if (lower === 'computer hardware and gsm repair' || lower === 'computer hardware & gsm repair' || lower === 'gsm repair' || lower === 'computer hardware and gsm' || lower === 'computer hardware') return 'Computer hardware and GSM repair';
+    if (lower === 'fine arts' || lower === 'fine art' || lower === 'cultural and creative arts' || lower === 'cultural & creative arts' || lower === 'creative arts' || lower === 'creative art' || lower === 'cca') return 'Fine Arts';
+    if (lower === 'horticulture and crop production' || lower === 'horticulture and crop' || lower === 'horticulture & crop production' || lower === 'crop production') return 'Horticulture and Crop Production';
 
     return trimmed.split(' ')
         .map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
@@ -264,25 +266,26 @@ const authoritativeCurriculumByStream = {
         "Computer Hardware and GSM repair", "Horticulture", "Home Economics",
         "Agricultural Science", "Oral English", "Intermediate Science", "Basic Science",
         "Basic Technology", "CRS", "Business Studies", "PHE", "Nigeria History",
-        "ICT", "Citizenship and Heritage Studies"
+        "ICT", "Citizenship and Heritage Studies", "Fine Arts"
     ],
     science: [
         "English Language", "Mathematics", "Physics", "Chemistry", "Biology",
         "Economics", "Further Mathematics", "Digital Technology", "ICT",
         "Oral English", "Geography", "Civic Education", "Agricultural Science",
-        "Horticulture and crop production", "Computer hardware and GSM repair",
+        "Horticulture and Crop Production", "Computer hardware and GSM repair",
         "Catering craft"
     ],
     commercial: [
         "English Language", "Mathematics", "Financial Accounting", "Commerce", "Government",
         "Economics", "Further Mathematics", "Digital Technology", "ICT",
         "Oral English", "Civic Education", "Marketing", "Catering craft",
-        "Computer hardware and GSM repair"
+        "Computer hardware and GSM repair", "Horticulture and Crop Production"
     ],
     art: [
         "English Language", "Mathematics", "Literature in English", "CRS", "Government",
         "Economics", "Digital Technology", "ICT", "Oral English", "Yoruba",
-        "Civic Education", "Catering craft", "Computer hardware and GSM repair"
+        "Civic Education", "Catering craft", "Computer hardware and GSM repair",
+        "Horticulture and Crop Production"
     ]
 };
 

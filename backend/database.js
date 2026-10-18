@@ -770,11 +770,11 @@ function seedDefaultCatalog() {
         'Agricultural Science', 'Oral English', 'Intermediate Science', 'Basic Science',
         'Basic Technology', 'CRS', 'Business Studies', 'PHE', 'Nigeria History',
         'Physics', 'Chemistry', 'Biology', 'Economics', 'Further Mathematics',
-        'ICT', 'Geography', 'Horticulture and crop production',
+        'ICT', 'Geography', 'Horticulture and Crop Production',
         'Computer hardware and GSM repair', 'Catering craft',
         'Financial Accounting', 'Commerce', 'Government', 'Marketing',
         'Literature in English', 'CRS/IRS', 'Computer Studies',
-        'Fine Art', 'History', 'Citizenship and Heritage Studies'
+        'Fine Art', 'Fine Arts', 'History', 'Citizenship and Heritage Studies'
     ];
 
     const subjectInsertSql = `INSERT OR IGNORE INTO subjects (name, is_active) VALUES (?, 1);`;
@@ -912,25 +912,26 @@ async function runAutoNormalization() {
             "Computer Hardware and GSM repair", "Horticulture", "Home Economics",
             "Agricultural Science", "Oral English", "Intermediate Science", "Basic Science",
             "Basic Technology", "CRS", "Business Studies", "PHE", "Nigeria History",
-            "ICT", "Citizenship and Heritage Studies"
+            "ICT", "Citizenship and Heritage Studies", "Fine Arts"
         ];
         const scienceSubjects = [
             "English Language", "Mathematics", "Physics", "Chemistry", "Biology",
             "Economics", "Further Mathematics", "Digital Technology", "ICT",
             "Oral English", "Geography", "Civic Education", "Agricultural Science",
-            "Horticulture and crop production", "Computer hardware and GSM repair",
+            "Horticulture and Crop Production", "Computer hardware and GSM repair",
             "Catering craft"
         ];
         const commercialSubjects = [
             "English Language", "Mathematics", "Financial Accounting", "Commerce", "Government",
             "Economics", "Further Mathematics", "Digital Technology", "ICT",
             "Oral English", "Civic Education", "Marketing", "Catering craft",
-            "Computer hardware and GSM repair"
+            "Computer hardware and GSM repair", "Horticulture and Crop Production"
         ];
         const artsSubjects = [
             "English Language", "Mathematics", "Literature in English", "CRS", "Government",
             "Economics", "Digital Technology", "ICT", "Oral English", "Yoruba",
-            "Civic Education", "Catering craft", "Computer hardware and GSM repair"
+            "Civic Education", "Catering craft", "Computer hardware and GSM repair",
+            "Horticulture and Crop Production"
         ];
 
         const allStreamSubjects = Array.from(new Set([
@@ -1006,7 +1007,9 @@ async function runAutoNormalization() {
             ['Computer Studies', ['comp sci', 'computer', 'computer science', 'computer studies']],
             ['Civic Education', ['civics', 'civic education']],
             ['Citizenship and Heritage Studies', ['citizenship and heritage studies', 'citizenship and heritage', 'citizenship & heritage studies', 'chs', 'citizenship studies']],
-            ['Computer hardware and GSM repair', ['computer hardware and gsm repair', 'computer hardware and gsm', 'computer hardware', 'gsm repair', 'computer hardware & gsm repair']]
+            ['Computer hardware and GSM repair', ['computer hardware and gsm repair', 'computer hardware and gsm', 'computer hardware', 'gsm repair', 'computer hardware & gsm repair']],
+            ['Fine Arts', ['fine arts', 'fine art', 'cultural and creative arts', 'cultural & creative arts', 'creative arts', 'creative art', 'cca']],
+            ['Horticulture and Crop Production', ['horticulture and crop production', 'horticulture and crop', 'horticulture & crop production', 'crop production']]
         ];
 
         for (const [canonical, variants] of aliasMappings) {

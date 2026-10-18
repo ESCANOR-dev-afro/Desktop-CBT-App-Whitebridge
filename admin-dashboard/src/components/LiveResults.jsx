@@ -200,7 +200,16 @@ export default function LiveResults({
     const canonicalMap = {
       'agric': 'Agricultural Science',
       'agriculture': 'Agricultural Science',
-      'basic tech': 'Basic Technology'
+      'basic tech': 'Basic Technology',
+      'fine art': 'Fine Arts',
+      'fine arts': 'Fine Arts',
+      'cultural and creative arts': 'Fine Arts',
+      'cultural & creative arts': 'Fine Arts',
+      'creative arts': 'Fine Arts',
+      'cca': 'Fine Arts',
+      'horticulture and crop production': 'Horticulture and Crop Production',
+      'horticulture and crop': 'Horticulture and Crop Production',
+      'horticulture & crop production': 'Horticulture and Crop Production',
     };
     const names = Array.from(
       new Set(
@@ -232,7 +241,7 @@ export default function LiveResults({
         'Computer Hardware and GSM repair', 'Horticulture', 'Home Economics',
         'Agricultural Science', 'Oral English', 'Intermediate Science', 'Basic Science',
         'Basic Technology', 'CRS', 'Business Studies', 'PHE', 'Nigeria History', 'ICT',
-        'Citizenship and Heritage Studies'
+        'Citizenship and Heritage Studies', 'Fine Arts'
       ];
     }
     if (upper.includes('SCIENCE')) {
@@ -240,7 +249,7 @@ export default function LiveResults({
         'English Language', 'Mathematics', 'Physics', 'Chemistry', 'Biology',
         'Economics', 'Further Mathematics', 'Digital Technology', 'ICT',
         'Oral English', 'Geography', 'Civic Education', 'Agricultural Science',
-        'Horticulture and crop production', 'Computer hardware and GSM repair',
+        'Horticulture and Crop Production', 'Computer hardware and GSM repair',
         'Catering craft'
       ];
     }
@@ -249,14 +258,15 @@ export default function LiveResults({
         'English Language', 'Mathematics', 'Financial Accounting', 'Commerce', 'Government',
         'Economics', 'Further Mathematics', 'Digital Technology', 'ICT',
         'Oral English', 'Civic Education', 'Marketing', 'Catering craft',
-        'Computer hardware and GSM repair'
+        'Computer hardware and GSM repair', 'Horticulture and Crop Production'
       ];
     }
     if (upper.includes('ART')) {
       return [
         'English Language', 'Mathematics', 'Literature in English', 'CRS', 'Government',
         'Economics', 'Digital Technology', 'ICT', 'Oral English', 'Yoruba',
-        'Civic Education', 'Catering craft', 'Computer hardware and GSM repair'
+        'Civic Education', 'Catering craft', 'Computer hardware and GSM repair',
+        'Horticulture and Crop Production'
       ];
     }
     return [];

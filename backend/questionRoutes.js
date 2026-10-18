@@ -52,6 +52,8 @@ function normalizeSubjectName(rawSubject) {
     if (lower === 'history' || lower === 'nigerian history' || lower === 'nigeria history') return 'Nigeria History';
     if (lower === 'citizenship and heritage studies' || lower === 'citizenship and heritage' || lower === 'citizenship & heritage studies' || lower === 'chs' || lower === 'citizenship studies') return 'Citizenship and Heritage Studies';
     if (lower === 'computer hardware and gsm repair' || lower === 'computer hardware & gsm repair' || lower === 'gsm repair' || lower === 'computer hardware and gsm' || lower === 'computer hardware') return 'Computer hardware and GSM repair';
+    if (lower === 'fine arts' || lower === 'fine art' || lower === 'cultural and creative arts' || lower === 'cultural & creative arts' || lower === 'creative arts' || lower === 'creative art' || lower === 'cca') return 'Fine Arts';
+    if (lower === 'horticulture and crop production' || lower === 'horticulture and crop' || lower === 'horticulture & crop production' || lower === 'crop production') return 'Horticulture and Crop Production';
 
     return trimmed.split(' ')
         .map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())

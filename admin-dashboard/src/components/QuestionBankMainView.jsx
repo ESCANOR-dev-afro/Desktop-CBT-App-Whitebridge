@@ -88,7 +88,17 @@ const canonicalMap = {
   'chs': 'Citizenship and Heritage Studies',
   'computer hardware and gsm repair': 'Computer hardware and GSM repair',
   'computer hardware & gsm repair': 'Computer hardware and GSM repair',
-  'gsm repair': 'Computer hardware and GSM repair'
+  'gsm repair': 'Computer hardware and GSM repair',
+  'fine art': 'Fine Arts',
+  'fine arts': 'Fine Arts',
+  'cultural and creative arts': 'Fine Arts',
+  'cultural & creative arts': 'Fine Arts',
+  'creative arts': 'Fine Arts',
+  'creative art': 'Fine Arts',
+  'cca': 'Fine Arts',
+  'horticulture and crop production': 'Horticulture and Crop Production',
+  'horticulture and crop': 'Horticulture and Crop Production',
+  'horticulture & crop production': 'Horticulture and Crop Production'
 };
 
 const normalizeSubjectName = (raw) => {

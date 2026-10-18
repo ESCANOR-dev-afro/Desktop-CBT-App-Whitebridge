@@ -100,7 +100,17 @@ export default function AddStudentModal({
     'computer science': 'Computer Studies',
     'computer studies': 'Computer Studies',
     'civics': 'Civic Education',
-    'civic education': 'Civic Education'
+    'civic education': 'Civic Education',
+    'fine art': 'Fine Arts',
+    'fine arts': 'Fine Arts',
+    'cultural and creative arts': 'Fine Arts',
+    'cultural & creative arts': 'Fine Arts',
+    'creative arts': 'Fine Arts',
+    'creative art': 'Fine Arts',
+    'cca': 'Fine Arts',
+    'horticulture and crop production': 'Horticulture and Crop Production',
+    'horticulture and crop': 'Horticulture and Crop Production',
+    'horticulture & crop production': 'Horticulture and Crop Production'
   };
 
   const baseTier = studentClass.replace(/\s+(Science|Art|Commercial|Gold|Silver|Diamond)$/i, '').trim();

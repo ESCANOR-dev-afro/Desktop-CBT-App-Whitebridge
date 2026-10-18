@@ -37,25 +37,26 @@ async function sync() {
             "Computer Hardware and GSM repair", "Horticulture", "Home Economics",
             "Agricultural Science", "Oral English", "Intermediate Science", "Basic Science",
             "Basic Technology", "CRS", "Business Studies", "PHE", "Nigeria History",
-            "ICT", "Citizenship and Heritage Studies"
+            "ICT", "Citizenship and Heritage Studies", "Fine Arts"
         ];
         const scienceSubjects = [
             "English Language", "Mathematics", "Physics", "Chemistry", "Biology",
             "Economics", "Further Mathematics", "Digital Technology", "ICT",
             "Oral English", "Geography", "Civic Education", "Agricultural Science",
-            "Horticulture and crop production", "Computer hardware and GSM repair",
+            "Horticulture and Crop Production", "Computer hardware and GSM repair",
             "Catering craft"
         ];
         const commercialSubjects = [
             "English Language", "Mathematics", "Financial Accounting", "Commerce", "Government",
             "Economics", "Further Mathematics", "Digital Technology", "ICT",
             "Oral English", "Civic Education", "Marketing", "Catering craft",
-            "Computer hardware and GSM repair"
+            "Computer hardware and GSM repair", "Horticulture and Crop Production"
         ];
         const artsSubjects = [
             "English Language", "Mathematics", "Literature in English", "CRS", "Government",
             "Economics", "Digital Technology", "ICT", "Oral English", "Yoruba",
-            "Civic Education", "Catering craft", "Computer hardware and GSM repair"
+            "Civic Education", "Catering craft", "Computer hardware and GSM repair",
+            "Horticulture and Crop Production"
         ];
 
         // 1. Insert into `subjects` master catalog
