@@ -23,6 +23,7 @@ const { handleQuestionBankUpload } = require('./questionRoutes');
 const { parseDocxBuffer, parsePlainText, deleteDiagramFiles, cleanupOrphanedDiagramFiles, cleanupStalePreviewDiagrams } = require('./services/docxQuestionParser');
 const workstationManager = require('./services/workstationManager');
 const questionCache = require('./services/questionCache');
+const calculatorPolicyService = require('./services/calculatorPolicyService');
 
 // Configure Multer memory storage for uploaded documents
 const upload = multer({ 
@@ -805,6 +806,23 @@ router.get('/workstation/:nodeId/audit', async (req, res, next) => {
         return res.status(200).json(result);
     } catch (error) {
         console.error('❌ [Workstation Audit Error]:', error);
+        next(error);
+    }
+});
+
+/**
+ * POST /api/admin/workstation/:nodeId/lock
+ * Invigilator command to manually lock a student's exam screen (zero DB touch).
+ */
+router.post('/workstation/:nodeId/lock', async (req, res, next) => {
+    try {
+        const { nodeId } = req.params;
+        const performedBy = req.body?.performed_by || 'CHIEF_INVIGILATOR';
+        const reason = req.body?.reason || 'Exam screen locked by invigilator';
+        const result = await workstationManager.lockNode(nodeId, performedBy, reason);
+        return res.status(result.success ? 200 : 404).json(result);
+    } catch (error) {
+        console.error('❌ [Workstation Lock Error]:', error);
         next(error);
     }
 });
@@ -2977,6 +2995,14 @@ router.get('/questions', async (req, res, next) => {
             );
         }
 
+        const calculatorPolicy = calculatorPolicyService.getPolicy({
+            session: targetSession,
+            term: targetTerm,
+            className: targetClass,
+            subject: targetSubject,
+            assessmentType: targetSlot
+        });
+
         return res.json({
             success: true,
             count: matchedQuestions.length,
@@ -2992,9 +3018,11 @@ router.get('/questions', async (req, res, next) => {
             presetMode: configRow ? configRow.preset_mode : (targetSlot === 'examination' ? 'examination' : 'ca_test'),
             customCount: configRow ? configRow.custom_count : 30,
             isActive: configRow ? Boolean(configRow.is_active) : false,
+            calculatorMode: calculatorPolicy.calculatorMode,
+            calculator_mode: calculatorPolicy.calculatorMode,
             questions: matchedQuestions,
             slotCounts: slotCounts,
-            assessment_config: configRow || null
+            assessment_config: configRow ? { ...configRow, calculator_mode: calculatorPolicy.calculatorMode, calculatorMode: calculatorPolicy.calculatorMode } : null
         });
     } catch (err) {
         next(err);
@@ -3368,6 +3396,14 @@ router.get('/assessment-config', async (req, res, next) => {
 
         const row = await dbGet(sql, params);
 
+        const calculatorPolicy = calculatorPolicyService.getPolicy({
+            session: reqSession,
+            term: reqTerm,
+            className: reqClass,
+            subject: reqSubject || '',
+            assessmentType: reqSlot
+        });
+
         if (row) {
             return res.status(200).json({
                 success: true,
@@ -3383,7 +3419,9 @@ router.get('/assessment-config', async (req, res, next) => {
                     custom_count: row.custom_count || 30,
                     shuffle_questions: row.shuffle_questions !== 0,
                     shuffle_options: row.shuffle_options !== 0,
-                    is_active: row.is_active === 1
+                    is_active: row.is_active === 1,
+                    calculatorMode: calculatorPolicy.calculatorMode,
+                    calculator_mode: calculatorPolicy.calculatorMode
                 }
             });
         }
@@ -3414,13 +3452,86 @@ router.get('/assessment-config', async (req, res, next) => {
                 custom_count: defaultCount,
                 shuffle_questions: true,
                 shuffle_options: true,
-                is_active: false
+                is_active: false,
+                calculatorMode: calculatorPolicy.calculatorMode,
+                calculator_mode: calculatorPolicy.calculatorMode
             }
         });
     } catch (err) {
         next(err);
     }
 });
+
+// --------------------------------------------------------------------------
+// 11c. GET & POST/PUT /api/admin/calculator-policy
+// Standalone JSON-backed 3-Mode Calculator Delivery Policy ('none' | 'basic' | 'scientific')
+// --------------------------------------------------------------------------
+router.get('/calculator-policy', (req, res) => {
+    try {
+        const reqSession = req.query.session || '2026/2027';
+        const reqTerm = req.query.term || '1st Term';
+        const reqClass = req.query.class ? String(req.query.class).trim() : 'ALL';
+        const reqSubject = req.query.subject ? String(req.query.subject).trim() : '';
+        const reqSlot = (req.query.assessmentType || req.query.assessment_slot || req.query.assessmentSlot || req.query.slot || 'midterm_ca');
+
+        const policy = calculatorPolicyService.getPolicy({
+            session: reqSession,
+            term: reqTerm,
+            className: reqClass,
+            subject: reqSubject,
+            assessmentType: reqSlot
+        });
+
+        return res.status(200).json({
+            success: true,
+            calculatorMode: policy.calculatorMode,
+            calculator_mode: policy.calculatorMode,
+            policy
+        });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message || 'Failed to load calculator policy.' });
+    }
+});
+
+const handleSaveCalculatorPolicy = (req, res) => {
+    try {
+        const body = req.body || {};
+        const reqSession = body.session || '2026/2027';
+        const reqTerm = body.term || '1st Term';
+        const reqClass = body.class || body.className || 'ALL';
+        const reqSubject = body.subject ? String(body.subject).trim() : '';
+        const reqSlot = body.assessmentType || body.assessment_slot || body.assessmentSlot || body.slot || 'midterm_ca';
+        const rawMode = body.calculatorMode || body.calculator_mode || body.mode;
+
+        if (!reqSubject) {
+            return res.status(400).json({ success: false, message: 'Subject is required to save calculator policy.' });
+        }
+
+        const saved = calculatorPolicyService.setPolicy({
+            session: reqSession,
+            term: reqTerm,
+            className: reqClass,
+            subject: reqSubject,
+            assessmentType: reqSlot,
+            calculatorMode: rawMode,
+            updatedBy: body.performed_by || 'ADMIN'
+        });
+
+        return res.status(200).json({
+            success: true,
+            message: `Calculator delivery policy set to "${saved.calculatorMode.toUpperCase()}" for ${saved.class} - ${saved.subject} (${saved.assessmentType}).`,
+            calculatorMode: saved.calculatorMode,
+            calculator_mode: saved.calculatorMode,
+            policy: saved
+        });
+    } catch (err) {
+        const status = err.message && err.message.includes('Invalid calculatorMode') ? 400 : 500;
+        return res.status(status).json({ success: false, message: err.message || 'Failed to save calculator policy.' });
+    }
+};
+
+router.post('/calculator-policy', handleSaveCalculatorPolicy);
+router.put('/calculator-policy', handleSaveCalculatorPolicy);
 
 router.post('/assessment-config', async (req, res, next) => {
     try {

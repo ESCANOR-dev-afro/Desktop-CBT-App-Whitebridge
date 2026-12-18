@@ -7,6 +7,7 @@ import {
   User,
   Clock,
   Unlock,
+  Lock,
   Send,
   AlertTriangle,
   RefreshCw,
@@ -40,7 +41,7 @@ export default function WorkstationMonitorView({ onShowToast }) {
 
   const [isLoading, setIsLoading] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState(null);
-  const [selectedFilter, setSelectedFilter] = useState('all'); // 'all' | 'in_progress' | 'flagged' | 'connected' | 'submitted' | 'offline'
+  const [selectedFilter, setSelectedFilter] = useState('all'); // 'all' | 'in_progress' | 'flagged' | 'locked' | 'connected' | 'submitted' | 'offline'
   const [searchQuery, setSearchQuery] = useState('');
   const [inspectedNodeId, setInspectedNodeId] = useState(null);
   const [inspectedAudit, setInspectedAudit] = useState(null);
@@ -129,7 +130,34 @@ export default function WorkstationMonitorView({ onShowToast }) {
     }
   }, [inspectedNodeId, fetchNodeAudit]);
 
-  // Invigilator Action: Unlock Workstation
+  // Invigilator Action: Lock Student Exam Screen (Zero DB Touch)
+  const handleLockNode = async (nodeId) => {
+    try {
+      setIsActionLoading(true);
+      const res = await fetch(`/api/admin/workstation/${nodeId}/lock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          performed_by: 'CHIEF_INVIGILATOR',
+          reason: 'Exam screen locked by invigilator'
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (onShowToast) onShowToast(data.message || `Exam screen locked for ${nodeId}.`, 'warning');
+        fetchWorkstationGrid(true);
+        fetchNodeAudit(nodeId);
+      } else {
+        if (onShowToast) onShowToast(data.message || 'Failed to lock exam screen.', 'error');
+      }
+    } catch (err) {
+      if (onShowToast) onShowToast('Action failed: LAN connection issue.', 'error');
+    } finally {
+      setIsActionLoading(false);
+    }
+  };
+
+  // Invigilator Action: Unlock Workstation / Exam Screen
   const handleUnlockNode = async (nodeId) => {
     try {
       setIsActionLoading(true);
@@ -204,6 +232,7 @@ export default function WorkstationMonitorView({ onShowToast }) {
 
       if (selectedFilter === 'in_progress') return node.status === 'IN_PROGRESS';
       if (selectedFilter === 'flagged') return node.status === 'FLAGGED';
+      if (selectedFilter === 'locked') return Boolean(node.admin_locked);
       if (selectedFilter === 'connected') return node.status === 'CONNECTED';
       if (selectedFilter === 'submitted') return node.status === 'SUBMITTED';
       if (selectedFilter === 'offline') return node.status === 'OFFLINE';
@@ -421,6 +450,7 @@ export default function WorkstationMonitorView({ onShowToast }) {
                 { id: 'all', label: 'All' },
                 { id: 'in_progress', label: 'Active' },
                 { id: 'flagged', label: 'Flagged' },
+                { id: 'locked', label: 'Locked' },
                 { id: 'connected', label: 'Connected' },
                 { id: 'submitted', label: 'Submitted' },
                 { id: 'offline', label: 'Offline' },
@@ -454,7 +484,13 @@ export default function WorkstationMonitorView({ onShowToast }) {
             let statusText = 'OFFLINE';
             let dotColor = 'bg-slate-500';
 
-            if (node.status === 'IN_PROGRESS') {
+            if (node.admin_locked && node.status !== 'FLAGGED') {
+              statusBorder = 'border-amber-500 dark:border-amber-500 shadow-md shadow-amber-500/20 ring-1 ring-amber-500/40';
+              statusBg = 'bg-amber-50/70 dark:bg-amber-950/30';
+              badgeBg = 'bg-amber-500 text-white font-black';
+              statusText = node.status === 'IN_PROGRESS' ? 'IN PROGRESS' : node.status;
+              dotColor = 'bg-amber-500';
+            } else if (node.status === 'IN_PROGRESS') {
               statusBorder = 'border-emerald-500/60 dark:border-emerald-500/40 hover:border-emerald-500 shadow-sm shadow-emerald-500/10';
               statusBg = 'bg-emerald-50/40 dark:bg-emerald-950/20';
               badgeBg = 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30';
@@ -493,16 +529,24 @@ export default function WorkstationMonitorView({ onShowToast }) {
                 } transition-all duration-150 cursor-pointer flex flex-col justify-between space-y-2.5 group relative overflow-hidden`}
               >
                 {/* Card Top: Node ID & Status Indicator */}
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center space-x-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center space-x-1.5 min-w-0">
                     <span className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
-                    <span className="font-extrabold text-xs text-slate-900 dark:text-slate-100 group-hover:text-brand transition-colors">
+                    <span className="font-extrabold text-xs text-slate-900 dark:text-slate-100 group-hover:text-brand transition-colors truncate">
                       Seat #{node.seat_number}
                     </span>
                   </div>
-                  <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md uppercase tracking-wider ${badgeBg}`}>
-                    {statusText}
-                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {node.admin_locked && (
+                      <span className="text-[9px] font-black px-1.5 py-0.5 rounded-md uppercase tracking-wider bg-amber-600 text-white flex items-center gap-0.5 shadow-xs">
+                        <Lock className="w-2.5 h-2.5" />
+                        <span>LOCKED</span>
+                      </span>
+                    )}
+                    <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-md uppercase tracking-wider ${badgeBg}`}>
+                      {statusText}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Card Middle: Student Name or IP */}
@@ -599,6 +643,19 @@ export default function WorkstationMonitorView({ onShowToast }) {
 
             {/* Modal Body */}
             <div className="p-6 overflow-y-auto space-y-6 flex-1">
+              {/* Admin Screen Lock Active Banner */}
+              {activeNode.admin_locked && (
+                <div className="p-4 bg-amber-500/10 border-2 border-amber-500/40 rounded-xl flex items-start space-x-3 text-amber-800 dark:text-amber-300">
+                  <Lock className="w-5 h-5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <div className="flex-1">
+                    <h4 className="font-extrabold text-sm">Exam Screen Locked by Invigilator</h4>
+                    <p className="text-xs mt-0.5 text-amber-700/90 dark:text-amber-300/90">
+                      Student exam screen, countdown timer, and input controls are currently frozen. Unlocking will restore the paused duration automatically.
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* Status Alert Banner if Flagged */}
               {activeNode.status === 'FLAGGED' && (
                 <div className="p-4 bg-red-500/10 border-2 border-red-500/40 rounded-xl flex items-start space-x-3 text-red-700 dark:text-red-400">
@@ -606,7 +663,7 @@ export default function WorkstationMonitorView({ onShowToast }) {
                   <div className="flex-1">
                     <h4 className="font-extrabold text-sm">Security Flag Triggered (Window Blur / Tab Switch)</h4>
                     <p className="text-xs mt-0.5 text-red-600/90 dark:text-red-400/90">
-                      The candidate minimized the exam window, switched applications, or lost focus. Terminal is currently in flagged lockout status.
+                      The candidate minimized the exam window, switched applications, or lost focus. Click &ldquo;Lock Exam Screen&rdquo; to freeze the candidate&apos;s screen, or dismiss the alert.
                     </p>
                   </div>
                 </div>
@@ -729,8 +786,8 @@ export default function WorkstationMonitorView({ onShowToast }) {
                 Authorized Invigilator Overrides (100% Offline)
               </div>
 
-              <div className="flex items-center space-x-3">
-                {activeNode.status === 'FLAGGED' && (
+              <div className="flex flex-wrap items-center gap-2.5">
+                {activeNode.admin_locked ? (
                   <button
                     type="button"
                     disabled={isActionLoading}
@@ -738,11 +795,35 @@ export default function WorkstationMonitorView({ onShowToast }) {
                     className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-md shadow-emerald-600/20 flex items-center space-x-1.5 transition-all cursor-pointer disabled:opacity-50"
                   >
                     <Unlock className="w-3.5 h-3.5" />
-                    <span>Unlock Workstation</span>
+                    <span>Unlock Exam Screen</span>
+                  </button>
+                ) : (
+                  (activeNode.status === 'IN_PROGRESS' || activeNode.status === 'CONNECTED' || activeNode.status === 'FLAGGED') && (
+                    <button
+                      type="button"
+                      disabled={isActionLoading}
+                      onClick={() => handleLockNode(activeNode.node_id)}
+                      className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-bold shadow-md shadow-amber-600/20 flex items-center space-x-1.5 transition-all cursor-pointer disabled:opacity-50"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Lock Exam Screen</span>
+                    </button>
+                  )
+                )}
+
+                {activeNode.status === 'FLAGGED' && !activeNode.admin_locked && (
+                  <button
+                    type="button"
+                    disabled={isActionLoading}
+                    onClick={() => handleUnlockNode(activeNode.node_id)}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-md shadow-emerald-600/20 flex items-center space-x-1.5 transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>Clear Alert</span>
                   </button>
                 )}
 
-                {(activeNode.status === 'IN_PROGRESS' || activeNode.status === 'FLAGGED') && (
+                {(activeNode.status === 'IN_PROGRESS' || activeNode.status === 'FLAGGED' || activeNode.admin_locked) && (
                   <button
                     type="button"
                     disabled={isActionLoading}

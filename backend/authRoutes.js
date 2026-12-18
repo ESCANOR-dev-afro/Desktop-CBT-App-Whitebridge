@@ -10,6 +10,8 @@ const express = require('express');
 const router = express.Router();
 const db = require('./database');
 const workstationManager = require('./services/workstationManager');
+const calculatorPolicyService = require('./services/calculatorPolicyService');
+const workstationLockStore = require('./services/workstationLockStore');
 
 /**
  * Utility helper to run SQL queries returning a single row as a Promise.
@@ -368,12 +370,28 @@ const handleStudentLogin = async (req, res, next) => {
             const expiresAt = activeSesRow.expires_at ? new Date(activeSesRow.expires_at) : new Date(now.getTime() + sessionDurationMinutes * 60 * 1000);
 
             if (expiresAt.getTime() > now.getTime() && deliveredQuestions.length > 0) {
-                const remainingSeconds = Math.max(0, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
+                const nodeForLock = workstationManager.resolveNode(req);
+                const lockState = workstationLockStore.getLockState({
+                    nodeId: nodeForLock?.node_id,
+                    ip: nodeForLock?.ip || clientIp,
+                    studentReg: student.registration_no || student.reg_number,
+                    sessionId: activeSesRow.session_id
+                });
+                const pausedSeconds = Math.floor((Number(lockState.effectivePausedMs) || 0) / 1000);
+                const remainingSeconds = Math.max(0, Math.floor((expiresAt.getTime() + pausedSeconds * 1000 - now.getTime()) / 1000));
                 let selectedAnswers = {};
                 try { selectedAnswers = JSON.parse(activeSesRow.selected_answers_json || '{}'); } catch (_) {}
 
                 // Merge session snapshot answers with live answers table (answers table takes precedence)
                 const mergedAnswers = { ...selectedAnswers, ...answersMap };
+                const activeTermRec = await dbGet(`SELECT session, name FROM academic_terms WHERE is_current = 1 LIMIT 1`);
+                const calcPolicy = calculatorPolicyService.getPolicy({
+                    session: activeTermRec?.session || '2026/2027',
+                    term: activeTermRec?.name || '1st Term',
+                    className: activeSesRow.class_name || student.class,
+                    subject: activeSesRow.subject_name,
+                    assessmentType: activeSesRow.assessment_slot || 'midterm_ca'
+                });
 
                 activeSessionObj = {
                     session_id: activeSesRow.session_id,
@@ -384,6 +402,9 @@ const handleStudentLogin = async (req, res, next) => {
                     expires_at: activeSesRow.expires_at,
                     duration_minutes: sessionDurationMinutes,
                     duration_seconds: remainingSeconds,
+                    calculatorMode: calcPolicy.calculatorMode,
+                    calculator_mode: calcPolicy.calculatorMode,
+                    lockState,
                     delivered_questions: deliveredQuestions,
                     selected_answers: mergedAnswers,
                     saved_answers: mergedAnswers
@@ -422,6 +443,7 @@ const handleStudentLogin = async (req, res, next) => {
             workstationManager.recordLogin(req, {
                 student_name: student.first_name ? `${student.surname}, ${student.first_name}` : student.surname,
                 student_reg: student.registration_no || student.reg_number,
+                session_id: sessionId,
                 class_tier: student.class,
                 subject: (student.assigned_subject || '').split(/[,;]/)[0]?.trim() || 'General'
             });
@@ -680,6 +702,14 @@ async function fetchActiveExamsForStudent({ studentId, studentClass, session, te
             ? Math.min(parseInt(row.custom_count, 10), actualCount)
             : actualCount;
 
+        const calcPolicy = calculatorPolicyService.getPolicy({
+            session: row.session,
+            term: row.term,
+            className: row.class || studentClass,
+            subject: row.subject,
+            assessmentType: row.assessment_slot || 'welcome_test'
+        });
+
         return {
             id: row.config_id || row.id,
             config_id: row.config_id || row.id,
@@ -697,6 +727,8 @@ async function fetchActiveExamsForStudent({ studentId, studentClass, session, te
             duration_minutes: Number(row.duration_minutes) > 0 ? Number(row.duration_minutes) : 15,
             duration: Number(row.duration_minutes) > 0 ? Number(row.duration_minutes) : 15,
             preset_mode: row.preset_mode || 'ca_test',
+            calculatorMode: calcPolicy.calculatorMode,
+            calculator_mode: calcPolicy.calculatorMode,
             questions_count: targetDeliveryCount,
             question_count: targetDeliveryCount,
             total_questions: actualCount,
@@ -1059,10 +1091,12 @@ router.post('/student/session-heartbeat', async (req, res, next) => {
         }
 
         // Record heartbeat in workstation manager
+        let node = null;
         try {
-            workstationManager.recordHeartbeat(req, {
+            node = workstationManager.recordHeartbeat(req, {
                 student_name: student.first_name ? `${student.surname}, ${student.first_name}` : student.surname,
                 student_reg: student.registration_no || student.reg_number,
+                session_id: req.body?.session_id || req.body?.sessionId,
                 class_tier: student.class,
                 subject: subName || student.assigned_subject,
                 current_question: currIdx,
@@ -1074,11 +1108,20 @@ router.post('/student/session-heartbeat', async (req, res, next) => {
             });
         } catch (_) {}
 
+        const lockState = workstationLockStore.getLockState({
+            nodeId: node?.node_id,
+            ip: node?.ip || workstationManager.extractClientIp(req),
+            studentReg: student.registration_no || student.reg_number,
+            sessionId: req.body?.session_id || req.body?.sessionId || node?.session_id
+        });
+
         return res.status(200).json({
             success: true,
             message: 'Heartbeat recorded successfully.',
             timestamp: new Date().toISOString(),
-            status: activeStatus
+            status: activeStatus,
+            node_id: node?.node_id || null,
+            lockState
         });
 
     } catch (error) {

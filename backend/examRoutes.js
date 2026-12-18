@@ -11,6 +11,8 @@ const router = express.Router();
 const db = require('./database');
 const workstationManager = require('./services/workstationManager');
 const questionCache = require('./services/questionCache');
+const calculatorPolicyService = require('./services/calculatorPolicyService');
+const workstationLockStore = require('./services/workstationLockStore');
 
 /**
  * Utility helper to run SQL SELECT queries returning multiple rows as a Promise.
@@ -556,6 +558,21 @@ router.get('/questions/:subject', async (req, res, next) => {
                             savedAnswersMap[r.question_id] = r.selected_option;
                         }
 
+                        const calcPolicy = calculatorPolicyService.getPolicy({
+                            session: academicSession,
+                            term: academicTerm,
+                            className: targetClass,
+                            subject: normalizedSubject,
+                            assessmentType: assessmentSlot
+                        });
+                        const node = workstationManager.resolveNode(req);
+                        const lockState = workstationLockStore.getLockState({
+                            nodeId: node?.node_id,
+                            ip: node?.ip || workstationManager.extractClientIp(req),
+                            studentReg: req.query.reg_number || req.query.registration_no || node?.student_reg,
+                            sessionId: activeSession.id
+                        });
+
                         return res.status(200).json({
                             success: true,
                             status: "RESUMED",
@@ -571,6 +588,9 @@ router.get('/questions/:subject', async (req, res, next) => {
                             duration: durationMinutes,
                             duration_seconds: durationMinutes * 60,
                             durationSeconds: durationMinutes * 60,
+                            calculatorMode: calcPolicy.calculatorMode,
+                            calculator_mode: calcPolicy.calculatorMode,
+                            lockState,
                             count: orderedQuestions.length,
                             saved_answers: savedAnswersMap,
                             answers: savedAnswersMap,
@@ -696,6 +716,21 @@ router.get('/questions/:subject', async (req, res, next) => {
             }
         }
 
+        const calcPolicy = calculatorPolicyService.getPolicy({
+            session: academicSession,
+            term: academicTerm,
+            className: targetClass,
+            subject: normalizedSubject,
+            assessmentType: assessmentSlot
+        });
+        const node = workstationManager.resolveNode(req);
+        const lockState = workstationLockStore.getLockState({
+            nodeId: node?.node_id,
+            ip: node?.ip || workstationManager.extractClientIp(req),
+            studentReg: req.query.reg_number || req.query.registration_no || node?.student_reg,
+            sessionId: activeSession ? activeSession.id : null
+        });
+
         return res.status(200).json({
             success: true,
             subject: normalizedSubject.toLowerCase(),
@@ -712,6 +747,9 @@ router.get('/questions/:subject', async (req, res, next) => {
             duration: durationMinutes,
             duration_seconds: durationMinutes * 60,
             durationSeconds: durationMinutes * 60,
+            calculatorMode: calcPolicy.calculatorMode,
+            calculator_mode: calcPolicy.calculatorMode,
+            lockState,
             count: sampledQuestions.length,
             questions: sanitizeQuestionsForClient(sampledQuestions)
         });
@@ -852,11 +890,18 @@ const handleNodeHeartbeat = async (req, res, next) => {
                 [session_id, student_id]
             );
         }
+        const lockState = workstationLockStore.getLockState({
+            nodeId: node?.node_id,
+            ip: node?.ip || workstationManager.extractClientIp(req),
+            studentReg: req.body?.student_reg || req.body?.regNumber || node?.student_reg,
+            sessionId: session_id || node?.session_id
+        });
         return res.status(200).json({
             success: true,
             node_id: node?.node_id,
             seat_number: node?.seat_number,
             status: node?.status,
+            lockState,
             timestamp: new Date().toISOString()
         });
     } catch (error) {
@@ -867,6 +912,57 @@ const handleNodeHeartbeat = async (req, res, next) => {
 
 router.post('/node-heartbeat', handleNodeHeartbeat);
 router.post('/heartbeat', handleNodeHeartbeat);
+
+/**
+ * GET /api/exam/workstation-events (SSE)
+ * Pushes immediate ADMIN_SCREEN_LOCK / ADMIN_SCREEN_UNLOCK events to the target student client.
+ */
+router.get('/workstation-events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') {
+        res.flushHeaders();
+    }
+
+    const node = workstationManager.resolveNode(req, req.query.node_id || req.query.nodeId);
+    const clientIp = workstationManager.extractClientIp(req);
+    const studentReg = req.query.reg_number || req.query.registration_no || req.query.regNumber || node?.student_reg || '';
+    const sessionId = req.query.session_id || req.query.sessionId || node?.session_id || null;
+
+    const unsubscribe = workstationLockStore.subscribe({
+        res,
+        nodeId: node?.node_id || '',
+        ip: node?.ip || clientIp,
+        studentReg,
+        sessionId
+    });
+
+    req.on('close', () => {
+        unsubscribe();
+    });
+});
+
+/**
+ * GET /api/exam/workstation-status
+ * Lightweight HTTP poll fallback for lock state.
+ */
+router.get('/workstation-status', (req, res) => {
+    const node = workstationManager.resolveNode(req, req.query.node_id || req.query.nodeId);
+    const clientIp = workstationManager.extractClientIp(req);
+    const lockState = workstationLockStore.getLockState({
+        nodeId: node?.node_id,
+        ip: node?.ip || clientIp,
+        studentReg: req.query.reg_number || req.query.registration_no || req.query.regNumber || node?.student_reg,
+        sessionId: req.query.session_id || req.query.sessionId || node?.session_id
+    });
+    return res.status(200).json({
+        success: true,
+        node_id: node?.node_id || null,
+        lockState
+    });
+});
 
 // --------------------------------------------------------------------------
 // 3. POST /api/exam/submit & POST /api/student/exam/submit
@@ -884,15 +980,16 @@ const handleExamSubmit = async (req, res) => {
   let targetSlot = rawSlot || null;
 
   // Update Workstation Seat Status to SUBMITTED
+  const submittedSessionId = body.sessionId || body.session_id || null;
   try {
     workstationManager.recordSubmit(req, {
       student_reg: regNo,
+      session_id: submittedSessionId,
       subject: subject,
       slot: targetSlot
     });
   } catch (_) {}
   const answersStr = typeof body.answers === 'string' ? body.answers : JSON.stringify(body.answers || body.answers_json || body.user_answers || {});
-  const submittedSessionId = body.sessionId || body.session_id || null;
 
   // If candidate details are inside a nested student object
   if (!regNo && !studentId && body.student) {
@@ -1213,7 +1310,17 @@ router.get('/student/active-session', async (req, res, next) => {
         const sessionDurationMinutes = Number(activeSes.duration_minutes) > 0 ? Number(activeSes.duration_minutes) : 15;
         const expiresAt = new Date(activeSes.expires_at || (new Date(activeSes.started_at).getTime() + sessionDurationMinutes * 60 * 1000));
 
-        if (expiresAt.getTime() <= now.getTime()) {
+        const node = workstationManager.resolveNode(req);
+        const lockState = workstationLockStore.getLockState({
+            nodeId: node?.node_id,
+            ip: node?.ip || workstationManager.extractClientIp(req),
+            studentReg: student.registration_no || student.reg_number || node?.student_reg,
+            sessionId: activeSes.session_id
+        });
+        const pausedSeconds = Math.floor((Number(lockState.effectivePausedMs) || 0) / 1000);
+        const effectiveExpiresAt = new Date(expiresAt.getTime() + pausedSeconds * 1000);
+
+        if (effectiveExpiresAt.getTime() <= now.getTime()) {
             await dbRun(`UPDATE student_exam_sessions SET status = 'EXPIRED' WHERE session_id = ?`, [activeSes.session_id]);
             return res.status(200).json({
                 success: true,
@@ -1224,7 +1331,7 @@ router.get('/student/active-session', async (req, res, next) => {
             });
         }
 
-        const remainingSeconds = Math.max(0, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
+        const remainingSeconds = Math.max(0, Math.floor((effectiveExpiresAt.getTime() - now.getTime()) / 1000));
         let deliveredQuestions = [];
         try { deliveredQuestions = JSON.parse(activeSes.delivered_questions_json || '[]'); } catch (_) {}
 
@@ -1232,6 +1339,14 @@ router.get('/student/active-session', async (req, res, next) => {
         try { selectedAnswers = JSON.parse(activeSes.selected_answers_json || '{}'); } catch (_) {}
 
         const subjRec = await dbGet(`SELECT id FROM subjects WHERE LOWER(name) = LOWER(?)`, [activeSes.subject_name]);
+        const activeTermRec = await dbGet(`SELECT session, name FROM academic_terms WHERE is_current = 1 LIMIT 1`);
+        const calcPolicy = calculatorPolicyService.getPolicy({
+            session: activeTermRec?.session || '2026/2027',
+            term: activeTermRec?.name || '1st Term',
+            className: activeSes.class_name || student.class,
+            subject: activeSes.subject_name,
+            assessmentType: activeSes.assessment_slot || 'midterm_ca'
+        });
 
         const sessionData = {
             id: activeSes.session_id,
@@ -1247,6 +1362,9 @@ router.get('/student/active-session', async (req, res, next) => {
             expires_at: activeSes.expires_at,
             duration_minutes: sessionDurationMinutes,
             duration_seconds: remainingSeconds,
+            calculatorMode: calcPolicy.calculatorMode,
+            calculator_mode: calcPolicy.calculatorMode,
+            lockState,
             delivered_questions: deliveredQuestions,
             selected_answers: selectedAnswers
         };
@@ -1388,11 +1506,31 @@ const handleStartExamSession = async (req, res, next) => {
         const now = new Date();
         const durationMinutes = Number(examConfig.duration_minutes || 15);
 
+        const startSessionSlot = req.body.assessment_slot || req.body.slot || 'welcome_test';
+        const startSessionAcad = req.body.session || '2026/2027';
+        const startSessionTerm = req.body.term || '1st Term';
+        const startCalcPolicy = calculatorPolicyService.getPolicy({
+            session: startSessionAcad,
+            term: startSessionTerm,
+            className: studentClass,
+            subject: normalizedSubject,
+            assessmentType: startSessionSlot
+        });
+
         if (activeSes) {
+            const node = workstationManager.resolveNode(req);
+            const lockState = workstationLockStore.getLockState({
+                nodeId: node?.node_id,
+                ip: node?.ip || workstationManager.extractClientIp(req),
+                studentReg: node?.student_reg,
+                sessionId: activeSes.session_id
+            });
+            const pausedSeconds = Math.floor((Number(lockState.effectivePausedMs) || 0) / 1000);
             const expiresAt = new Date(activeSes.expires_at || (new Date(activeSes.started_at).getTime() + durationMinutes * 60 * 1000));
+            const effectiveExpiresAt = new Date(expiresAt.getTime() + pausedSeconds * 1000);
 
             // Check if expired
-            if (expiresAt.getTime() <= now.getTime()) {
+            if (effectiveExpiresAt.getTime() <= now.getTime()) {
                 await dbRun(`UPDATE student_exam_sessions SET status = 'EXPIRED' WHERE session_id = ?`, [activeSes.session_id]);
                 return res.status(403).json({
                     success: false,
@@ -1400,7 +1538,7 @@ const handleStartExamSession = async (req, res, next) => {
                 });
             }
 
-            const remainingSeconds = Math.max(0, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
+            const remainingSeconds = Math.max(0, Math.floor((effectiveExpiresAt.getTime() - now.getTime()) / 1000));
             let deliveredQuestions = [];
             try { deliveredQuestions = JSON.parse(activeSes.delivered_questions_json || '[]'); } catch (_) {}
 
@@ -1417,6 +1555,9 @@ const handleStartExamSession = async (req, res, next) => {
                 delivery_count: deliveredQuestions.length,
                 duration_minutes: durationMinutes,
                 duration_seconds: remainingSeconds,
+                calculatorMode: startCalcPolicy.calculatorMode,
+                calculator_mode: startCalcPolicy.calculatorMode,
+                lockState,
                 expires_at: activeSes.expires_at,
                 current_question_index: activeSes.current_question_index || 0,
                 questions: deliveredQuestions,
@@ -1511,6 +1652,9 @@ const handleStartExamSession = async (req, res, next) => {
             delivery_count: deliveredQuestions.length,
             duration_minutes: durationMinutes,
             duration_seconds: durationMinutes * 60,
+            calculatorMode: startCalcPolicy.calculatorMode,
+            calculator_mode: startCalcPolicy.calculatorMode,
+            lockState: workstationLockStore.getLockState({ sessionId: newSessionId }),
             questions: deliveredQuestions,
             question_order: deliveredQuestions.map(q => q.id),
             selected_answers: {}

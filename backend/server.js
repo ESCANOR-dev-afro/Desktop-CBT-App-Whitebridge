@@ -39,6 +39,8 @@ const silentRoutes = [
     '/health',
     '/api/exam/node-heartbeat',
     '/api/exam/heartbeat',
+    '/api/exam/workstation-events',
+    '/api/exam/workstation-status',
     '/api/student/session-heartbeat',
     '/api/admin/dashboard-stats',
     '/api/admin/dashboard/stats',

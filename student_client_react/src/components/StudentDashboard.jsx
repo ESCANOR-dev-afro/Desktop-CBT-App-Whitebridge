@@ -94,6 +94,13 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
         (durationInMinutes * 60)
       );
 
+      const resolvedCalcMode =
+        res?.calculatorMode ||
+        res?.calculator_mode ||
+        exam?.calculatorMode ||
+        exam?.calculator_mode ||
+        'basic';
+
       onSelectSubject({
         subject: subjectName,
         sessionId: res.session_id || sessionId,
@@ -101,6 +108,8 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
         session: paperSession,
         term: paperTerm,
         configId: exam.config_id || exam.id || res.config_id || null,
+        calculatorMode: resolvedCalcMode,
+        lockState: res.lockState || null,
         questions: res.questions,
         durationMinutes: durationInMinutes,
         durationSeconds: durationInSeconds,

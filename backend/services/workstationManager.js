@@ -9,6 +9,7 @@
 
 const db = require('../database');
 const { logAuditAction } = require('./auditLogger');
+const workstationLockStore = require('./workstationLockStore');
 
 // 92-Seat Workstation In-Memory Registry (NODE-101 to NODE-192)
 const nodes = new Map();
@@ -24,6 +25,7 @@ function initNodes() {
             status: 'OFFLINE', // 'OFFLINE' | 'CONNECTED' | 'IN_PROGRESS' | 'FLAGGED' | 'SUBMITTED'
             student_name: null,
             student_reg: null,
+            session_id: null,
             class_tier: null,
             subject: null,
             assessment_slot: null,
@@ -33,9 +35,35 @@ function initNodes() {
             time_remaining: null,
             last_heartbeat: 0,
             is_locked: false,
+            admin_locked: false,
+            locked_at: null,
+            total_paused_ms: 0,
+            last_pause_offset_ms: 0,
+            lock_seq: 0,
             recent_events: []
         });
     }
+
+    // Hydrate persisted manual screen locks across server restarts (zero DB touch)
+    for (const rec of workstationLockStore.getAllRecords()) {
+        const node = nodes.get(rec.nodeId);
+        if (!node) continue;
+        node.admin_locked = Boolean(rec.isLocked);
+        if (rec.isLocked) {
+            node.is_locked = true;
+            node.locked_at = rec.lockedAt;
+        }
+        node.total_paused_ms = Number(rec.totalPausedMs) || 0;
+        node.last_pause_offset_ms = Number(rec.lastPauseOffsetMs) || 0;
+        node.lock_seq = Number(rec.lockSeq) || 0;
+        if (rec.studentReg && !node.student_reg) {
+            node.student_reg = rec.studentReg;
+        }
+        if (rec.sessionId !== undefined && rec.sessionId !== null) {
+            node.session_id = rec.sessionId;
+        }
+    }
+
     console.log('🖥️ [Workstation Registry] Initialized 92 physical hardware workstation nodes on 192.168.10.x subnet (NODE-101 to NODE-192).');
 }
 
@@ -117,12 +145,12 @@ function resolveNode(reqOrIp, customNodeId) {
 /**
  * Pushes a timestamped event into node recent_events log (caps at 20 entries).
  */
-function pushNodeEvent(node, type, message) {
+function pushNodeEvent(node, type, message, presetEvent = null) {
     if (!node) return;
     if (!Array.isArray(node.recent_events)) {
         node.recent_events = [];
     }
-    const eventObj = {
+    const eventObj = presetEvent ? { ...presetEvent } : {
         id: `evt-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         timestamp: new Date().toISOString(),
         time: new Date().toLocaleTimeString('en-US', { hour12: false }),
@@ -136,6 +164,31 @@ function pushNodeEvent(node, type, message) {
 }
 
 /**
+ * Syncs node admin lock metadata from workstationLockStore onto the registry node.
+ */
+function syncNodeLockFields(node) {
+    if (!node) return node;
+    const rec = workstationLockStore.findRecord({
+        nodeId: node.node_id,
+        ip: node.ip,
+        studentReg: node.student_reg,
+        sessionId: node.session_id
+    });
+    const summary = workstationLockStore.computePauseSummary(rec);
+    node.admin_locked = summary.isLocked;
+    node.locked_at = summary.lockedAt;
+    node.total_paused_ms = summary.totalPausedMs;
+    node.last_pause_offset_ms = summary.lastPauseOffsetMs;
+    node.lock_seq = summary.lockSeq;
+    if (summary.isLocked) {
+        node.is_locked = true;
+    } else if (node.status !== 'FLAGGED' && node.status !== 'SUBMITTED') {
+        node.is_locked = false;
+    }
+    return node;
+}
+
+/**
  * Records student login from workstation terminal.
  */
 function recordLogin(reqOrIp, payload = {}) {
@@ -145,10 +198,20 @@ function recordLogin(reqOrIp, payload = {}) {
     node.status = 'CONNECTED';
     node.student_name = payload.student_name || payload.studentName || node.student_name;
     node.student_reg = payload.student_reg || payload.studentReg || payload.regNumber || node.student_reg;
+    if (payload.session_id !== undefined && payload.session_id !== null) {
+        node.session_id = payload.session_id;
+    }
     node.class_tier = payload.class_tier || payload.classId || payload.studentClass || node.class_tier;
     node.subject = payload.subject || payload.subjectName || node.subject;
     node.last_heartbeat = Date.now();
-    node.is_locked = false;
+
+    workstationLockStore.syncCandidateIdentity({
+        nodeId: node.node_id,
+        ip: node.ip,
+        studentReg: node.student_reg,
+        sessionId: node.session_id
+    });
+    syncNodeLockFields(node);
 
     pushNodeEvent(node, 'STUDENT_LOGIN', `Candidate ${node.student_name || node.student_reg || 'Student'} logged in on Seat #${node.seat_number}`);
     return node;
@@ -167,6 +230,9 @@ function recordHeartbeat(reqOrIp, payload = {}) {
     }
     if (payload.student_reg || payload.studentReg || payload.regNumber || payload.registration_no) {
         node.student_reg = payload.student_reg || payload.studentReg || payload.regNumber || payload.registration_no;
+    }
+    if (payload.session_id !== undefined || payload.sessionId !== undefined) {
+        node.session_id = payload.session_id !== undefined ? payload.session_id : payload.sessionId;
     }
     if (payload.class_tier || payload.classId || payload.class || payload.studentClass) {
         node.class_tier = payload.class_tier || payload.classId || payload.class || payload.studentClass;
@@ -191,7 +257,14 @@ function recordHeartbeat(reqOrIp, payload = {}) {
         node.time_remaining = payload.time_remaining !== undefined ? payload.time_remaining : payload.remainingSeconds;
     }
 
-    // Security Tab-Switch / Blur Detection
+    workstationLockStore.syncCandidateIdentity({
+        nodeId: node.node_id,
+        ip: node.ip,
+        studentReg: node.student_reg,
+        sessionId: node.session_id
+    });
+
+    // Security Tab-Switch / Blur Detection (Admin-side alert; does NOT trigger student screen lock overlay)
     if (payload.is_blurred === true || payload.status === 'FLAGGED' || payload.event === 'WINDOW_BLUR_TAB_SWITCH') {
         node.status = 'FLAGGED';
         node.is_locked = true;
@@ -223,6 +296,7 @@ function recordHeartbeat(reqOrIp, payload = {}) {
         node.status = 'CONNECTED';
     }
 
+    syncNodeLockFields(node);
     return node;
 }
 
@@ -235,6 +309,13 @@ function recordSubmit(reqOrIp, payload = {}) {
 
     node.status = 'SUBMITTED';
     node.last_heartbeat = Date.now();
+    workstationLockStore.clearSessionLock({
+        nodeId: node.node_id,
+        ip: node.ip,
+        studentReg: payload.student_reg || node.student_reg,
+        sessionId: payload.session_id || node.session_id
+    });
+    syncNodeLockFields(node);
     pushNodeEvent(node, 'EXAM_SUBMITTED', `Candidate ${node.student_reg || ''} completed and submitted exam`);
     return node;
 }
@@ -246,9 +327,17 @@ function recordLogout(reqOrIp, payload = {}) {
     const node = resolveNode(reqOrIp, payload.node_id);
     if (!node) return null;
 
+    workstationLockStore.clearSessionLock({
+        nodeId: node.node_id,
+        ip: node.ip,
+        studentReg: node.student_reg,
+        sessionId: node.session_id
+    });
+
     node.status = 'CONNECTED';
     node.student_name = null;
     node.student_reg = null;
+    node.session_id = null;
     node.class_tier = null;
     node.subject = null;
     node.assessment_slot = null;
@@ -258,6 +347,10 @@ function recordLogout(reqOrIp, payload = {}) {
     node.time_remaining = null;
     node.last_heartbeat = Date.now();
     node.is_locked = false;
+    node.admin_locked = false;
+    node.locked_at = null;
+    node.total_paused_ms = 0;
+    node.last_pause_offset_ms = 0;
 
     pushNodeEvent(node, 'STUDENT_LOGOUT', `Workstation Seat #${node.seat_number} cleared and ready for next batch`);
     return node;
@@ -276,6 +369,7 @@ function getWorkstationGrid() {
     let countOffline = 0;
 
     const allNodes = [];
+    let countLocked = 0;
 
     for (const node of nodes.values()) {
         // Auto-mark stale nodes as OFFLINE if no heartbeat in >15s
@@ -286,6 +380,8 @@ function getWorkstationGrid() {
             node.status = 'OFFLINE';
         }
 
+        syncNodeLockFields(node);
+
         if (node.status === 'IN_PROGRESS') countInProgress++;
         else if (node.status === 'CONNECTED') countConnected++;
         else if (node.status === 'FLAGGED') countFlagged++;
@@ -293,6 +389,7 @@ function getWorkstationGrid() {
         else countOffline++;
 
         if (node.status !== 'OFFLINE') countOnline++;
+        if (node.admin_locked) countLocked++;
 
         allNodes.push({
             ...node,
@@ -307,6 +404,7 @@ function getWorkstationGrid() {
             in_progress: countInProgress,
             connected: countConnected,
             flagged: countFlagged,
+            locked: countLocked,
             submitted: countSubmitted,
             offline: countOffline
         },
@@ -328,6 +426,10 @@ function humanizeAuditAction(action, detailsStr) {
     switch (action) {
         case 'SECURITY_TAB_BLUR_FLAG':
             return detailsObj?.alert || 'Suspicious Activity: Candidate switched windows or minimized browser';
+        case 'ADMIN_SCREEN_LOCK':
+            return 'Exam screen locked by invigilator';
+        case 'ADMIN_SCREEN_UNLOCK':
+            return 'Exam screen unlocked by invigilator';
         case 'UNLOCK_WORKSTATION':
             return 'Workstation unlocked by invigilator';
         case 'FORCE_SUBMIT_EXAM':
@@ -392,10 +494,17 @@ async function getNodeAudit(nodeId) {
         console.warn('Notice: SQLite audit log fetch fallback active for node audit', err.message);
     }
 
+    // Merge persisted JSON lock/unlock telemetry events without touching SQLite
+    const jsonLockEvents = workstationLockStore.getNodeLockEvents(nodeId);
+    const seenIds = new Set(inMemoryEvents.map(e => e.id));
+    const mergedLockEvents = jsonLockEvents.filter(e => !seenIds.has(e.id));
+
     // Merge and sort chronologically (newest first)
-    const combined = [...inMemoryEvents, ...dbLogs].sort((a, b) => {
+    const combined = [...inMemoryEvents, ...mergedLockEvents, ...dbLogs].sort((a, b) => {
         return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime();
     });
+
+    syncNodeLockFields(node);
 
     return {
         success: true,
@@ -408,15 +517,79 @@ async function getNodeAudit(nodeId) {
 }
 
 /**
- * Unlocks a flagged/locked workstation node.
+ * Manually locks a student's exam screen via JSON/in-memory store (zero SQL queries).
+ */
+async function lockNode(nodeId, performedBy = 'CHIEF_INVIGILATOR', reason = 'Exam screen locked by invigilator') {
+    const node = nodes.get(nodeId);
+    if (!node) return { success: false, message: `Node ${nodeId} not found.` };
+
+    const result = workstationLockStore.lockWorkstation({
+        nodeId: node.node_id,
+        ip: node.ip,
+        studentReg: node.student_reg,
+        sessionId: node.session_id,
+        performedBy,
+        reason
+    });
+
+    syncNodeLockFields(node);
+    node.last_heartbeat = Date.now();
+
+    if (!result.alreadyLocked) {
+        pushNodeEvent(node, 'ADMIN_SCREEN_LOCK', result.event?.message || `Exam screen locked by invigilator (${performedBy}) — timer and input frozen`, result.event);
+    }
+
+    return {
+        success: true,
+        alreadyLocked: result.alreadyLocked,
+        message: result.alreadyLocked
+            ? `Seat #${node.seat_number} screen is already locked.`
+            : `Seat #${node.seat_number} exam screen locked.`,
+        lockState: result.state,
+        node: { ...node }
+    };
+}
+
+/**
+ * Unlocks a manually locked exam screen and/or clears a flagged workstation alert.
+ * Manual ADMIN_SCREEN_UNLOCK records zero SQL queries (purely in-memory + workstation_locks.json).
  */
 async function unlockNode(nodeId, performedBy = 'ADMIN') {
     const node = nodes.get(nodeId);
     if (!node) return { success: false, message: `Node ${nodeId} not found.` };
 
-    node.status = 'IN_PROGRESS';
+    const lockResult = workstationLockStore.unlockWorkstation({
+        nodeId: node.node_id,
+        ip: node.ip,
+        studentReg: node.student_reg,
+        sessionId: node.session_id,
+        performedBy
+    });
+
     node.is_locked = false;
+    node.admin_locked = false;
+    node.locked_at = null;
+    node.total_paused_ms = lockResult.state.totalPausedMs;
+    node.last_pause_offset_ms = lockResult.pausedMs;
+    node.lock_seq = lockResult.state.lockSeq;
     node.last_heartbeat = Date.now();
+
+    if (node.status === 'FLAGGED') {
+        node.status = node.subject ? 'IN_PROGRESS' : 'CONNECTED';
+    }
+
+    if (lockResult.wasLocked) {
+        const pausedSecs = Math.max(0, Math.round(lockResult.pausedMs / 1000));
+        const msg = lockResult.event?.message || `Exam screen unlocked by invigilator (${performedBy}) — paused ${pausedSecs}s restored`;
+        pushNodeEvent(node, 'ADMIN_SCREEN_UNLOCK', msg, lockResult.event);
+        return {
+            success: true,
+            message: `Seat #${node.seat_number} screen unlocked (${pausedSecs}s paused restored).`,
+            pausedMs: lockResult.pausedMs,
+            lockState: lockResult.state,
+            node: { ...node }
+        };
+    }
 
     const msg = `Workstation ${node.node_id} unlocked by invigilator (${performedBy})`;
     pushNodeEvent(node, 'INVIGILATOR_ACTION', msg);
@@ -430,7 +603,6 @@ async function unlockNode(nodeId, performedBy = 'ADMIN') {
         performed_by: performedBy
     });
 
-    // Update SQLite exam_sessions lock state
     if (node.student_reg) {
         db.run(
             `UPDATE exam_sessions SET is_locked = 0 WHERE workstation_ip = ? AND status = 'active'`,
@@ -439,7 +611,13 @@ async function unlockNode(nodeId, performedBy = 'ADMIN') {
         );
     }
 
-    return { success: true, message: `Seat #${node.seat_number} successfully unlocked.`, node };
+    return {
+        success: true,
+        message: `Seat #${node.seat_number} successfully unlocked.`,
+        pausedMs: 0,
+        lockState: lockResult.state,
+        node: { ...node }
+    };
 }
 
 /**
@@ -493,6 +671,7 @@ module.exports = {
     recordLogout,
     getWorkstationGrid,
     getNodeAudit,
+    lockNode,
     unlockNode,
     forceSubmitNode
 };

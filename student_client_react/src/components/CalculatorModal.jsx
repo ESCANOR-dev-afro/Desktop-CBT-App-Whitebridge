@@ -1,11 +1,16 @@
 import React, { useState } from 'react';
 import { Calculator, X, Delete } from 'lucide-react';
+import ScientificCalculatorModal from './ScientificCalculatorModal';
 
-export default function CalculatorModal({ isOpen, onClose }) {
+export default function CalculatorModal({ isOpen, onClose, mode = 'basic' }) {
   const [display, setDisplay] = useState('0');
   const [equation, setEquation] = useState('');
 
-  if (!isOpen) return null;
+  const normMode = String(mode || 'basic').trim().toLowerCase();
+  if (!isOpen || normMode === 'none') return null;
+  if (normMode === 'scientific') {
+    return <ScientificCalculatorModal isOpen={isOpen} onClose={onClose} />;
+  }
 
   const handleNum = (val) => {
     if (display === '0' || display === 'Error') {

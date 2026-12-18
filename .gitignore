@@ -26,7 +26,20 @@ logs/
 *.db-journal
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 backend/*.db
+
+# Live Runtime Data, Uploads & Local Backups
+backend/data/
+backend/uploads/
+backend/backups/
 
 # Environment & OS Metadata
 .env

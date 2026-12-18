@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Clock, Bookmark, ChevronLeft, ChevronRight, Calculator, Send, CheckCircle2, AlertTriangle, X, Image as ImageIcon, ZoomIn, LogOut, BookOpen, RefreshCw } from 'lucide-react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Clock, Bookmark, ChevronLeft, ChevronRight, Calculator, Send, CheckCircle2, AlertTriangle, X, Image as ImageIcon, ZoomIn, LogOut, BookOpen, RefreshCw, Lock, ShieldAlert } from 'lucide-react';
 import QuestionPalette from './QuestionPalette';
 import CalculatorModal from './CalculatorModal';
 import SubmitModal from './SubmitModal';
@@ -18,6 +18,8 @@ export default function ExamScreen({
   academicSession = '2026/2027',
   academicTerm = '1st Term',
   configId = null,
+  calculatorMode = 'basic',
+  initialLockState = null,
   questions,
   durationSeconds: initialDurationSeconds,
   initialAnswers = {},
@@ -26,6 +28,11 @@ export default function ExamScreen({
   onExamComplete,
 }) {
   const regNo = student?.reg_number || student?.registration_no || 'CANDIDATE';
+  const normalizedCalculatorMode = ['none', 'basic', 'scientific'].includes(
+    String(calculatorMode || 'basic').trim().toLowerCase()
+  )
+    ? String(calculatorMode || 'basic').trim().toLowerCase()
+    : 'basic';
   
   // Hydrate initial state with storageService fallback for 100% crash recovery & server session resumption
   const cachedAnswers = storageService.getAnswers(regNo, subject);
@@ -63,10 +70,108 @@ export default function ExamScreen({
   const [submitting, setSubmitting] = useState(false);
   const [lightboxImage, setLightboxImage] = useState(null);
   const [syncState, setSyncState] = useState({ status: 'SAVED', pendingCount: 0 });
+  const [lockState, setLockState] = useState(() => initialLockState || {
+    isLocked: false,
+    lockedAt: null,
+    totalPausedMs: 0,
+    lastPauseOffsetMs: 0,
+    lockSeq: 0,
+    reason: null
+  });
 
   const activeQuestion = questions[currentIndex] || null;
   const totalQuestions = questions.length;
   const isAutoSubmitting = useRef(false);
+  const isScreenLocked = Boolean(lockState?.isLocked);
+  const isScreenLockedRef = useRef(isScreenLocked);
+  isScreenLockedRef.current = isScreenLocked;
+  const timeRemainingRef = useRef(timeRemaining);
+  timeRemainingRef.current = timeRemaining;
+  const lastAppliedLockSeqRef = useRef(Number(initialLockState?.lockSeq) || 0);
+
+  const handleIncomingLockState = useCallback((nextLock) => {
+    if (!nextLock || typeof nextLock !== 'object') return;
+    const nextLocked = Boolean(nextLock.isLocked);
+    const nextSeq = Number(nextLock.lockSeq) || 0;
+
+    let storedFrozen = null;
+    try {
+      const raw = localStorage.getItem('cbt_lock_frozen_state');
+      if (raw) storedFrozen = JSON.parse(raw);
+    } catch (_) {}
+
+    if (nextLocked) {
+      setIsCalculatorOpen(false);
+      setIsSubmitModalOpen(false);
+      setIsPassageOpen(false);
+      setLightboxImage(null);
+      if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+
+      if (storedFrozen && nextLock.lockedAt && storedFrozen.lockedAt === nextLock.lockedAt) {
+        if (typeof storedFrozen.frozenRemainingSeconds === 'number' && timeRemainingRef.current < storedFrozen.frozenRemainingSeconds) {
+          setTimeRemaining(storedFrozen.frozenRemainingSeconds);
+        }
+      } else {
+        const serverDeltaMs = nextLock.serverTime ? nextLock.serverTime - Date.now() : 0;
+        const receiptDelayMs = nextLock.lockedAt
+          ? Math.max(0, Math.min(10000, (Date.now() + serverDeltaMs) - nextLock.lockedAt))
+          : 0;
+        const delaySecs = Math.round(receiptDelayMs / 1000);
+        const frozenRemaining = timeRemainingRef.current + delaySecs;
+        if (delaySecs > 0) {
+          setTimeRemaining(frozenRemaining);
+        }
+        try {
+          localStorage.setItem('cbt_lock_frozen_state', JSON.stringify({
+            lockedAt: nextLock.lockedAt || Date.now(),
+            frozenRemainingSeconds: frozenRemaining
+          }));
+        } catch (_) {}
+      }
+    } else if (isScreenLockedRef.current || storedFrozen) {
+      if (storedFrozen && typeof storedFrozen.frozenRemainingSeconds === 'number') {
+        if (timeRemainingRef.current < storedFrozen.frozenRemainingSeconds) {
+          setTimeRemaining(storedFrozen.frozenRemainingSeconds);
+        }
+      }
+      try {
+        localStorage.removeItem('cbt_lock_frozen_state');
+      } catch (_) {}
+    }
+
+    if (nextSeq > lastAppliedLockSeqRef.current) {
+      lastAppliedLockSeqRef.current = nextSeq;
+    }
+    setLockState(nextLock);
+  }, []);
+
+  // Ensure calculator stays closed when policy is 'none'
+  useEffect(() => {
+    if (normalizedCalculatorMode === 'none') {
+      setIsCalculatorOpen(false);
+    }
+  }, [normalizedCalculatorMode]);
+
+  // Block all keyboard shortcuts and context menu while exam screen is locked
+  useEffect(() => {
+    if (!isScreenLocked) return;
+    const blockEvent = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    window.addEventListener('keydown', blockEvent, { capture: true });
+    window.addEventListener('keypress', blockEvent, { capture: true });
+    window.addEventListener('keyup', blockEvent, { capture: true });
+    window.addEventListener('contextmenu', blockEvent, { capture: true });
+    return () => {
+      window.removeEventListener('keydown', blockEvent, { capture: true });
+      window.removeEventListener('keypress', blockEvent, { capture: true });
+      window.removeEventListener('keyup', blockEvent, { capture: true });
+      window.removeEventListener('contextmenu', blockEvent, { capture: true });
+    };
+  }, [isScreenLocked]);
 
   // Initialize and subscribe to resilient autosave offline queue
   useEffect(() => {
@@ -79,8 +184,12 @@ export default function ExamScreen({
     };
   }, [sessionId]);
 
-  // 1. Dynamic Countdown Timer Effect
+  // 1. Dynamic Countdown Timer Effect (freezes immediately when locked by invigilator)
   useEffect(() => {
+    if (isScreenLocked) {
+      return;
+    }
+
     if (timeRemaining <= 0) {
       if (!isAutoSubmitting.current) {
         handleAutoSubmit();
@@ -89,7 +198,11 @@ export default function ExamScreen({
     }
 
     const timer = setInterval(() => {
+      if (isScreenLockedRef.current) {
+        return;
+      }
       setTimeRemaining((prev) => {
+        if (isScreenLockedRef.current) return prev;
         if (prev <= 1) {
           clearInterval(timer);
           if (!isAutoSubmitting.current) {
@@ -102,43 +215,59 @@ export default function ExamScreen({
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [timeRemaining]);
+  }, [timeRemaining, isScreenLocked]);
 
-  // 2. Dynamic 5-Second Workstation Heartbeat & Live Sync
+  // Live payload ref so 5s heartbeat interval isn't torn down every second
+  const liveTelemetryRef = useRef({});
+  liveTelemetryRef.current = {
+    regNumber: regNo,
+    studentId: student?.id,
+    session_id: sessionId,
+    subjectId: subject,
+    subjectName: subject,
+    classId: student?.class,
+    assessment_slot: assessmentSlot,
+    assessmentSlot: assessmentSlot,
+    slot: assessmentSlot,
+    currentQuestionIndex: currentIndex,
+    answeredCount: Object.keys(answers).length,
+    totalQuestions: totalQuestions,
+    remainingSeconds: timeRemaining,
+    status: 'LIVE',
+  };
+
+  // 2. Dynamic 5-Second Workstation Heartbeat & Live Sync + Instant SSE Lock Subscription
   useEffect(() => {
     if (!student?.id) return;
 
     heartbeatService.startHeartbeat({
-      getPayload: () => ({
-        regNumber: regNo,
-        studentId: student?.id,
-        subjectId: subject,
-        subjectName: subject,
-        classId: student?.class,
-        assessment_slot: assessmentSlot,
-        assessmentSlot: assessmentSlot,
-        slot: assessmentSlot,
-        currentQuestionIndex: currentIndex,
-        answeredCount: Object.keys(answers).length,
-        totalQuestions: totalQuestions,
-        remainingSeconds: timeRemaining,
-        status: 'LIVE',
-      }),
+      getPayload: () => liveTelemetryRef.current,
+      onLockStateChange: handleIncomingLockState,
       intervalMs: 5000,
+    });
+
+    const unsubscribeSse = heartbeatService.subscribeWorkstationEvents({
+      regNumber: regNo,
+      studentId: student?.id,
+      sessionId,
+      onLockStateChange: handleIncomingLockState,
     });
 
     return () => {
       heartbeatService.stopHeartbeat();
+      unsubscribeSse();
     };
-  }, [student?.id, regNo, subject, assessmentSlot, currentIndex, answers, totalQuestions, timeRemaining]);
+  }, [student?.id, regNo, subject, sessionId, handleIncomingLockState]);
 
   // Anti-Cheat Window Blur / Tab Switch Security Telemetry
   useEffect(() => {
     const handleBlurOrHide = () => {
+      if (isScreenLockedRef.current) return;
       if (document.hidden || !document.hasFocus()) {
         heartbeatService.sendFlagEvent({
           regNumber: regNo,
           studentId: student?.id,
+          session_id: sessionId,
           student_name: student?.first_name ? `${student.surname}, ${student.first_name}` : student?.surname,
           subject: subject,
           class_tier: student?.class,
@@ -159,7 +288,7 @@ export default function ExamScreen({
       window.removeEventListener('blur', handleBlurOrHide);
       document.removeEventListener('visibilitychange', handleBlurOrHide);
     };
-  }, [regNo, student, subject, assessmentSlot, currentIndex, totalQuestions, timeRemaining]);
+  }, [regNo, student, sessionId, subject, assessmentSlot, currentIndex, totalQuestions, timeRemaining]);
 
   // 3. LocalStorage Real-Time Persistence for 100% Session & Crash Resilience
   useEffect(() => {
@@ -182,7 +311,7 @@ export default function ExamScreen({
   };
 
   const handleSelectOption = (optionKey) => {
-    if (!activeQuestion || submitting) return;
+    if (!activeQuestion || submitting || isScreenLockedRef.current) return;
 
     const qId = activeQuestion.id;
     const newAnswers = { ...answers, [qId]: optionKey };
@@ -206,7 +335,7 @@ export default function ExamScreen({
   };
 
   const handleClearSelection = (qId) => {
-    if (!qId || submitting) return;
+    if (!qId || submitting || isScreenLockedRef.current) return;
     const newAnswers = { ...answers };
     delete newAnswers[qId];
     setAnswers(newAnswers);
@@ -227,7 +356,7 @@ export default function ExamScreen({
   };
 
   const handleToggleFlag = () => {
-    if (!activeQuestion) return;
+    if (!activeQuestion || isScreenLockedRef.current) return;
     const qId = activeQuestion.id;
     const newFlagged = {
       ...flagged,
@@ -240,7 +369,7 @@ export default function ExamScreen({
   const subjectName = typeof subject === 'string' ? subject : (subject?.subject || subject?.name || '');
 
   const handleAutoSubmit = async () => {
-    if (isAutoSubmitting.current || submitting) return;
+    if (isAutoSubmitting.current || submitting || isScreenLockedRef.current) return;
     isAutoSubmitting.current = true;
     setSubmitting(true);
     heartbeatService.stopHeartbeat();
@@ -264,6 +393,7 @@ export default function ExamScreen({
     } catch (err) {
       console.warn('Auto-submit API warning:', err.message);
     } finally {
+      try { localStorage.removeItem('cbt_lock_frozen_state'); } catch (_) {}
       autosaveQueueService.clearQueue(sessionId);
       storageService.clearAnswers(regNo, subjectName);
       storageService.clearFlagged(regNo, subjectName);
@@ -280,6 +410,7 @@ export default function ExamScreen({
   };
 
   const handleConfirmManualSubmit = async () => {
+    if (isScreenLockedRef.current || submitting) return;
     setSubmitting(true);
     heartbeatService.stopHeartbeat();
     try {
@@ -301,6 +432,7 @@ export default function ExamScreen({
     } catch (err) {
       console.warn('Submit API warning:', err.message);
     } finally {
+      try { localStorage.removeItem('cbt_lock_frozen_state'); } catch (_) {}
       autosaveQueueService.clearQueue(sessionId);
       storageService.clearAnswers(regNo, subjectName);
       storageService.clearFlagged(regNo, subjectName);
@@ -417,20 +549,28 @@ export default function ExamScreen({
             </div>
           </div>
 
-          {/* Header Calculator Trigger */}
-          <button
-            onClick={() => setIsCalculatorOpen(!isCalculatorOpen)}
-            className="p-2.5 bg-white/20 hover:bg-white/30 text-white rounded-xl transition-colors hidden md:flex items-center gap-1.5 text-xs font-bold cursor-pointer"
-            title="Open Calculator"
-          >
-            <Calculator className="w-4 h-4 text-white" />
-            <span>Calc</span>
-          </button>
+          {/* Header Calculator Trigger (Hidden/Disabled when calculatorMode === 'none') */}
+          {normalizedCalculatorMode !== 'none' && (
+            <button
+              onClick={() => {
+                if (!isScreenLocked) setIsCalculatorOpen(!isCalculatorOpen);
+              }}
+              disabled={isScreenLocked}
+              className="p-2.5 bg-white/20 hover:bg-white/30 disabled:opacity-50 text-white rounded-xl transition-colors flex items-center gap-1.5 text-xs font-bold cursor-pointer"
+              title={normalizedCalculatorMode === 'scientific' ? 'Open Scientific Calculator' : 'Open Basic Calculator'}
+            >
+              <Calculator className="w-4 h-4 text-white" />
+              <span className="hidden sm:inline">{normalizedCalculatorMode === 'scientific' ? 'Sci Calc' : 'Calc'}</span>
+            </button>
+          )}
 
           {/* Header Submit Button */}
           <button
-            onClick={() => setIsSubmitModalOpen(true)}
-            className="px-4 py-2.5 bg-[#1E242B] dark:bg-slate-900 hover:bg-slate-800 dark:hover:bg-slate-800 text-white font-bold text-xs sm:text-sm rounded-xl shadow-md transition-all flex items-center gap-1.5 uppercase tracking-wider cursor-pointer border border-transparent dark:border-slate-700"
+            onClick={() => {
+              if (!isScreenLocked) setIsSubmitModalOpen(true);
+            }}
+            disabled={isScreenLocked}
+            className="px-4 py-2.5 bg-[#1E242B] dark:bg-slate-900 hover:bg-slate-800 dark:hover:bg-slate-800 disabled:opacity-50 text-white font-bold text-xs sm:text-sm rounded-xl shadow-md transition-all flex items-center gap-1.5 uppercase tracking-wider cursor-pointer border border-transparent dark:border-slate-700"
           >
             <Send className="w-4 h-4" />
             <span>SUBMIT EXAM</span>
@@ -588,8 +728,10 @@ export default function ExamScreen({
             {/* ACTION TOOLBAR: Previous / Clear / Next */}
             <div className="flex items-center justify-between pt-6 border-t border-slate-200 dark:border-slate-800 mt-6">
               <button
-                onClick={() => setCurrentIndex((prev) => Math.max(0, prev - 1))}
-                disabled={currentIndex === 0}
+                onClick={() => {
+                  if (!isScreenLocked) setCurrentIndex((prev) => Math.max(0, prev - 1));
+                }}
+                disabled={isScreenLocked || currentIndex === 0}
                 className="px-5 py-3.5 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed border border-[#E2E8F0] dark:border-slate-700 text-[#1E242B] dark:text-slate-200 font-bold text-xs sm:text-sm rounded-xl transition-all flex items-center gap-2 cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -599,7 +741,8 @@ export default function ExamScreen({
               {selectedOption && (
                 <button
                   onClick={() => handleClearSelection(activeQuestionId)}
-                  className="text-xs font-semibold text-[#64748B] dark:text-slate-400 hover:text-[#1E242B] dark:hover:text-slate-200 transition-colors underline cursor-pointer"
+                  disabled={isScreenLocked}
+                  className="text-xs font-semibold text-[#64748B] dark:text-slate-400 hover:text-[#1E242B] dark:hover:text-slate-200 transition-colors underline cursor-pointer disabled:opacity-40"
                 >
                   Clear Selection
                 </button>
@@ -607,13 +750,15 @@ export default function ExamScreen({
 
               <button
                 onClick={() => {
+                  if (isScreenLocked) return;
                   if (currentIndex < totalQuestions - 1) {
                     setCurrentIndex((prev) => prev + 1);
                   } else {
                     setIsSubmitModalOpen(true);
                   }
                 }}
-                className="px-6 py-3.5 bg-[#F96302] hover:bg-[#E05500] text-white font-extrabold text-xs sm:text-sm rounded-xl shadow-md shadow-[#F96302]/30 transition-all flex items-center gap-2 uppercase tracking-wider cursor-pointer"
+                disabled={isScreenLocked}
+                className="px-6 py-3.5 bg-[#F96302] hover:bg-[#E05500] disabled:opacity-40 text-white font-extrabold text-xs sm:text-sm rounded-xl shadow-md shadow-[#F96302]/30 transition-all flex items-center gap-2 uppercase tracking-wider cursor-pointer"
               >
                 <span>{currentIndex < totalQuestions - 1 ? 'NEXT QUESTION' : 'FINISH & SUBMIT'}</span>
                 <ChevronRight className="w-4 h-4" />
@@ -631,8 +776,12 @@ export default function ExamScreen({
             flagged={flagged}
             questions={questions}
             student={student}
-            onSelectQuestion={(idx) => setCurrentIndex(idx)}
-            onSubmitTrigger={() => setIsSubmitModalOpen(true)}
+            onSelectQuestion={(idx) => {
+              if (!isScreenLocked) setCurrentIndex(idx);
+            }}
+            onSubmitTrigger={() => {
+              if (!isScreenLocked) setIsSubmitModalOpen(true);
+            }}
           />
         </div>
 
@@ -665,18 +814,71 @@ export default function ExamScreen({
         passage={passageText}
       />
 
-      {/* Popover Calculator Modal */}
-      <CalculatorModal isOpen={isCalculatorOpen} onClose={() => setIsCalculatorOpen(false)} />
+      {/* Popover Calculator Modal (3-mode policy gated) */}
+      <CalculatorModal
+        isOpen={isCalculatorOpen && !isScreenLocked && normalizedCalculatorMode !== 'none'}
+        mode={normalizedCalculatorMode}
+        onClose={() => setIsCalculatorOpen(false)}
+      />
 
       {/* Manual Submit Confirmation Modal */}
       <SubmitModal
-        isOpen={isSubmitModalOpen}
+        isOpen={isSubmitModalOpen && !isScreenLocked}
         totalQuestions={totalQuestions}
         answeredCount={Object.keys(answers).length}
         submitting={submitting}
         onConfirm={handleConfirmManualSubmit}
         onCancel={() => setIsSubmitModalOpen(false)}
       />
+
+      {/* Full-Screen Non-Dismissible Invigilator Screen Lock Overlay */}
+      {isScreenLocked && (
+        <div
+          className="fixed inset-0 z-[100] bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-6 select-none"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="exam-lock-title"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="max-w-lg w-full bg-slate-900 border-2 border-amber-500/60 rounded-3xl p-8 shadow-2xl shadow-amber-500/10 text-center space-y-6">
+            <div className="w-20 h-20 rounded-2xl bg-amber-500/15 border-2 border-amber-500/40 flex items-center justify-center mx-auto text-amber-400">
+              <Lock className="w-10 h-10" />
+            </div>
+
+            <div className="space-y-2">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-500/30 text-amber-300 text-[11px] font-extrabold uppercase tracking-widest">
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>Invigilator Control Active</span>
+              </span>
+              <h2 id="exam-lock-title" className="text-2xl sm:text-3xl font-black text-white tracking-tight">
+                Exam Locked by Invigilator
+              </h2>
+              <p className="text-sm text-slate-300 leading-relaxed">
+                Your exam screen has been temporarily paused by an invigilator. All answer selections, navigation, and keyboard controls are locked until cleared.
+              </p>
+            </div>
+
+            <div className="bg-slate-950/90 border border-slate-800 rounded-2xl p-4 grid grid-cols-2 gap-3 text-left text-xs">
+              <div>
+                <p className="text-slate-500 font-bold uppercase text-[10px]">Candidate</p>
+                <p className="text-white font-bold truncate mt-0.5">
+                  {student?.first_name ? `${student.surname}, ${student.first_name}` : (student?.surname || regNo)}
+                </p>
+                <p className="text-slate-400 font-mono text-[11px]">{regNo}</p>
+              </div>
+              <div className="text-right">
+                <p className="text-slate-500 font-bold uppercase text-[10px]">Timer Frozen At</p>
+                <p className="text-amber-400 font-mono font-black text-lg mt-0.5">{formatTime(timeRemaining)}</p>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">Zero Time Lost</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-400">
+              Please remain seated and wait for the invigilator to unlock your workstation. Your exam will resume automatically on the exact question and remaining time.
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

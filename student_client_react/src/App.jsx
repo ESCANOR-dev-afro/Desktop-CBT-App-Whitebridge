@@ -64,6 +64,12 @@ export default function App() {
     return localStorage.getItem('cbt_config_id') || null;
   });
 
+  const [calculatorMode, setCalculatorMode] = useState(() => {
+    return localStorage.getItem('cbt_calculator_mode') || 'basic';
+  });
+
+  const [initialLockState, setInitialLockState] = useState(null);
+
   const [timeRemaining, setTimeRemaining] = useState(() => {
     const saved = localStorage.getItem('cbt_time_remaining');
     return saved && Number(saved) > 0 ? Number(saved) : (15 * 60);
@@ -113,10 +119,11 @@ export default function App() {
     if (academicSession) localStorage.setItem('cbt_academic_session', academicSession);
     if (academicTerm) localStorage.setItem('cbt_academic_term', academicTerm);
     if (configId) localStorage.setItem('cbt_config_id', String(configId));
+    if (calculatorMode) localStorage.setItem('cbt_calculator_mode', calculatorMode);
     if (questions.length > 0) localStorage.setItem('cbt_questions', JSON.stringify(questions));
     localStorage.setItem('cbt_duration_minutes', String(durationMinutes));
     if (completionInfo) localStorage.setItem('cbt_completion_info', JSON.stringify(completionInfo));
-  }, [stage, student, sessionId, subject, assessmentSlot, academicSession, academicTerm, configId, questions, durationMinutes, completionInfo]);
+  }, [stage, student, sessionId, subject, assessmentSlot, academicSession, academicTerm, configId, calculatorMode, questions, durationMinutes, completionInfo]);
 
   // Step 1: Login Success -> Navigate to Full-Screen Student Dashboard
   const handleLoginSuccess = ({ student: std, sessionId: sessId, savedAnswers: sAns }) => {
@@ -130,12 +137,15 @@ export default function App() {
   };
 
   // Step 2: Subject Selected on Dashboard -> Navigate to Pre-Exam Instructions
-  const handleSelectSubject = ({ subject: sub, sessionId: sId, questions: qList, durationMinutes: dMins, durationSeconds: dSecs, assessmentSlot: aSlot, session: aSession, term: aTerm, configId: cId, savedAnswers: sAns }) => {
+  const handleSelectSubject = ({ subject: sub, sessionId: sId, questions: qList, durationMinutes: dMins, durationSeconds: dSecs, assessmentSlot: aSlot, session: aSession, term: aTerm, configId: cId, calculatorMode: calcMode, lockState: initialLock, savedAnswers: sAns }) => {
     const validMinutes = Number(dMins) > 0 ? Number(dMins) : 15;
     const validSeconds = Number(dSecs) > 0 ? Number(dSecs) : validMinutes * 60;
     const resolvedSlot = aSlot || 'welcome_test';
     const resolvedSession = aSession || '2026/2027';
     const resolvedTerm = aTerm || '1st Term';
+    const resolvedCalcMode = ['none', 'basic', 'scientific'].includes(String(calcMode || 'basic').toLowerCase())
+      ? String(calcMode || 'basic').toLowerCase()
+      : 'basic';
 
     if (sId) setSessionId(sId);
     setSubject(sub);
@@ -143,6 +153,8 @@ export default function App() {
     setAcademicSession(resolvedSession);
     setAcademicTerm(resolvedTerm);
     if (cId) setConfigId(cId);
+    setCalculatorMode(resolvedCalcMode);
+    setInitialLockState(initialLock || null);
     setQuestions(qList);
     setDurationMinutes(validMinutes);
     setTimeRemaining(validSeconds);
@@ -150,6 +162,7 @@ export default function App() {
     localStorage.setItem('cbt_academic_session', resolvedSession);
     localStorage.setItem('cbt_academic_term', resolvedTerm);
     if (cId) localStorage.setItem('cbt_config_id', String(cId));
+    localStorage.setItem('cbt_calculator_mode', resolvedCalcMode);
     localStorage.setItem('cbt_duration_minutes', String(validMinutes));
     localStorage.setItem('cbt_time_remaining', String(validSeconds));
 
@@ -181,6 +194,8 @@ export default function App() {
     localStorage.removeItem('cbt_academic_session');
     localStorage.removeItem('cbt_academic_term');
     localStorage.removeItem('cbt_config_id');
+    localStorage.removeItem('cbt_calculator_mode');
+    localStorage.removeItem('cbt_lock_frozen_state');
     localStorage.removeItem('cbt_questions');
     localStorage.removeItem('cbt_duration_minutes');
     localStorage.removeItem('cbt_time_remaining');
@@ -195,6 +210,8 @@ export default function App() {
     setAcademicSession('2026/2027');
     setAcademicTerm('1st Term');
     setConfigId(null);
+    setCalculatorMode('basic');
+    setInitialLockState(null);
     setQuestions([]);
     setAnswers({});
     setFlagged({});
@@ -223,6 +240,8 @@ export default function App() {
     localStorage.removeItem('cbt_subject');
     localStorage.removeItem('cbt_assessment_slot');
     localStorage.removeItem('cbt_config_id');
+    localStorage.removeItem('cbt_calculator_mode');
+    localStorage.removeItem('cbt_lock_frozen_state');
     localStorage.removeItem('cbt_questions');
     localStorage.removeItem('cbt_duration_minutes');
     localStorage.removeItem('cbt_time_remaining');
@@ -230,6 +249,8 @@ export default function App() {
     localStorage.removeItem('cbt_flagged');
     localStorage.removeItem('cbt_current_index');
     localStorage.removeItem('cbt_completion_info');
+    setCalculatorMode('basic');
+    setInitialLockState(null);
     if (student && sessionId) {
       storageService.saveActiveSession({ student, sessionId, stage: 'DASHBOARD' });
     }
@@ -288,6 +309,8 @@ export default function App() {
           academicSession={academicSession}
           academicTerm={academicTerm}
           configId={configId}
+          calculatorMode={calculatorMode}
+          initialLockState={initialLockState}
           questions={questions}
           durationSeconds={timeRemaining}
           initialAnswers={answers}

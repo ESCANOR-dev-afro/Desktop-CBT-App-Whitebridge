@@ -156,7 +156,9 @@ export const storageService = {
         'cbt_assessment_slot',
         'cbt_config_id',
         'cbt_academic_session',
-        'cbt_academic_term'
+        'cbt_academic_term',
+        'cbt_calculator_mode',
+        'cbt_lock_frozen_state'
       ];
       specificKeys.forEach(k => {
         try { localStorage.removeItem(k); } catch (_) {}

@@ -24,7 +24,8 @@ import {
   FileType2,
   ClipboardCheck,
   Cpu,
-  Loader2
+  Loader2,
+  Calculator
 } from 'lucide-react';
 import MathRenderer from './MathRenderer';
 import { useAcademicSession } from '../context/AcademicSessionContext';
@@ -174,6 +175,9 @@ export default function QuestionBankMainView({
   const [customDeliveryCount, setCustomDeliveryCount] = useState('30');
   const [shuffleQuestions, setShuffleQuestions] = useState(true);
   const [shuffleOptions, setShuffleOptions] = useState(true);
+  const [calculatorMode, setCalculatorMode] = useState('basic'); // 'none' | 'basic' | 'scientific'
+  const [savingCalculatorPolicy, setSavingCalculatorPolicy] = useState(false);
+  const [calculatorFeedback, setCalculatorFeedback] = useState(null);
 
   const [savingDuration, setSavingDuration] = useState(false);
   const [togglingActive, setTogglingActive] = useState(false);
@@ -330,10 +334,13 @@ export default function QuestionBankMainView({
   const fetchBankQuestions = useCallback(async (signal) => {
     if (!selectedSubject || !activeClass || !selectedSlot) {
       setDbQuestions([]);
+      setCalculatorMode('basic');
+      setCalculatorFeedback(null);
       return;
     }
     setLoadingQuestions(true);
     setDbQuestions([]); // Instantly clear previous table list before fetch to prevent question bleed
+    setCalculatorFeedback(null);
     try {
       const canonicalSub = normalizeSubjectName(selectedSubject);
       const params = new URLSearchParams({
@@ -360,6 +367,8 @@ export default function QuestionBankMainView({
           if (data.slotCounts) {
             setSlotCounts(data.slotCounts);
           }
+          const resolvedCalc = data.calculatorMode || data.calculator_mode || data.assessment_config?.calculatorMode || data.assessment_config?.calculator_mode || 'basic';
+          setCalculatorMode(['none', 'basic', 'scientific'].includes(String(resolvedCalc).toLowerCase()) ? String(resolvedCalc).toLowerCase() : 'basic');
           const cfg = data.assessment_config || data.config;
           if (cfg) {
             if (cfg.duration_minutes !== undefined) setExamDurationInput(String(cfg.duration_minutes));
@@ -399,6 +408,52 @@ export default function QuestionBankMainView({
   useEffect(() => {
     setCurrentPage(1);
   }, [activeClass, selectedSubject, selectedSession, selectedTerm, selectedSlot, searchQuery, pageSize]);
+
+  const handleSaveCalculatorPolicy = async () => {
+    if (!selectedSubject) {
+      const msg = 'Please select a target subject before saving calculator policy.';
+      setCalculatorFeedback({ type: 'error', text: msg });
+      onShowToast(msg, 'error');
+      return;
+    }
+
+    try {
+      setSavingCalculatorPolicy(true);
+      setCalculatorFeedback(null);
+      const canonicalSub = normalizeSubjectName(selectedSubject);
+      const res = await fetch('/api/admin/calculator-policy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session: selectedSession,
+          term: selectedTerm,
+          class: activeClass,
+          subject: canonicalSub,
+          assessmentType: selectedSlot,
+          assessment_slot: selectedSlot,
+          calculatorMode
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data && data.success) {
+        const savedMode = data.calculatorMode || calculatorMode;
+        setCalculatorMode(savedMode);
+        const msg = data.message || `Calculator policy saved (${savedMode.toUpperCase()}).`;
+        setCalculatorFeedback({ type: 'success', text: msg });
+        onShowToast(msg, 'success');
+      } else {
+        const errMsg = (data && data.message) || 'Failed to save calculator policy.';
+        setCalculatorFeedback({ type: 'error', text: errMsg });
+        onShowToast(errMsg, 'error');
+      }
+    } catch (err) {
+      const errMsg = 'Network error saving calculator policy.';
+      setCalculatorFeedback({ type: 'error', text: errMsg });
+      onShowToast(errMsg, 'error');
+    } finally {
+      setSavingCalculatorPolicy(false);
+    }
+  };
 
   const handleSaveConfig = async () => {
     const parsed = parseInt(examDurationInput, 10);
@@ -1164,6 +1219,74 @@ export default function QuestionBankMainView({
             </div>
           </div>
 
+          {/* Calculator Delivery Policy (JSON-backed, Zero DB Touch) */}
+          <div className="pt-2 border-t border-slate-200 dark:border-darkBorder/60 space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 flex items-center space-x-1.5">
+                <Calculator className="w-3.5 h-3.5 text-brand" />
+                <span>Calculator Delivery Policy</span>
+              </label>
+              <span className="text-[10px] font-mono uppercase text-slate-500">
+                {calculatorMode}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5 bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-darkBorder">
+              {[
+                { id: 'none', label: 'None' },
+                { id: 'basic', label: 'Basic' },
+                { id: 'scientific', label: 'Scientific' }
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setCalculatorMode(opt.id);
+                    setCalculatorFeedback(null);
+                  }}
+                  className={`py-2 px-2 text-[11px] font-extrabold rounded-lg transition-all text-center cursor-pointer ${
+                    calculatorMode === opt.id
+                      ? 'bg-brand text-white shadow-md shadow-brand/20'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleSaveCalculatorPolicy}
+              disabled={savingCalculatorPolicy || !selectedSubject}
+              className="w-full px-3 py-2 bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center space-x-1.5 cursor-pointer"
+            >
+              {savingCalculatorPolicy ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Saving Policy...</span>
+                </>
+              ) : (
+                <>
+                  <Calculator className="w-3.5 h-3.5 text-brand" />
+                  <span>Save Calculator Policy</span>
+                </>
+              )}
+            </button>
+
+            {calculatorFeedback && (
+              <p
+                className={`text-[11px] font-semibold px-2.5 py-1.5 rounded-lg border ${
+                  calculatorFeedback.type === 'success'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                    : 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border-red-200 dark:border-red-800'
+                }`}
+              >
+                {calculatorFeedback.text}
+              </p>
+            )}
+          </div>
+
           {/* Exam Duration Scheduling Input */}
           <div className="pt-2 border-t border-slate-200 dark:border-darkBorder/60">
             <div className="flex items-center justify-between mb-1.5">
@@ -1412,7 +1535,7 @@ export default function QuestionBankMainView({
               </span>
             </div>
             <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-brand/10 text-brand border border-brand/20 shrink-0 ml-2">
-              {shuffleQuestions ? 'Q-Shuffle ON' : 'Q-Shuffle OFF'} | {shuffleOptions ? 'Opt-Shuffle ON' : 'Opt-Shuffle OFF'}
+              {shuffleQuestions ? 'Q-Shuffle ON' : 'Q-Shuffle OFF'} | {shuffleOptions ? 'Opt-Shuffle ON' : 'Opt-Shuffle OFF'} | Calc: {calculatorMode.toUpperCase()}
             </span>
           </div>
         </div>
