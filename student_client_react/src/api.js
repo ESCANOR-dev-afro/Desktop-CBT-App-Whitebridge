@@ -117,9 +117,10 @@ export const getAssignedExams = getAssignedPapers;
 /**
  * Fetch question paper for selected subject, session, term, and assessment slot
  */
-export const getExamQuestions = async (subject, studentId, sessionId, className, academicSession = '2026/2027', academicTerm = '1st Term', assessmentSlot = 'welcome_test') => {
+export const getExamQuestions = async (subject, studentId, sessionId, className, academicSession = '2026/2027', academicTerm = '1st Term', assessmentSlot = 'welcome_test', regNumber = '') => {
   const params = new URLSearchParams();
   if (studentId) params.append('student_id', studentId);
+  if (regNumber) params.append('reg_number', regNumber);
   if (sessionId) params.append('session_id', sessionId);
   if (className) params.append('class', className);
   if (academicSession) params.append('session', academicSession);
@@ -181,6 +182,17 @@ export const submitExam = async (studentId, sessionId, userAnswers, subject, ext
     ...extraParams,
   };
   const response = await apiClient.post('/exam/submit', payload);
+  return response.data;
+};
+
+/**
+ * Fetch active unexpired exam session (for F5 refresh & crash recovery sync)
+ */
+export const getActiveSession = async (studentId, regNumber) => {
+  const params = new URLSearchParams();
+  if (studentId) params.append('student_id', studentId);
+  if (regNumber) params.append('registration_no', regNumber);
+  const response = await apiClient.get(`/student/active-session?${params.toString()}`);
   return response.data;
 };
 

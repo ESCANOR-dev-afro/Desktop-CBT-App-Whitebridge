@@ -5,7 +5,7 @@ import InstructionsScreen from './components/InstructionsScreen';
 import ExamScreen from './components/ExamScreen';
 import CompletionScreen from './components/CompletionScreen';
 import storageService from './services/storageService';
-import { logoutStudent } from './api';
+import { logoutStudent, getActiveSession } from './api';
 
 export default function App() {
   // Screen Stage: 'LOGIN' | 'DASHBOARD' | 'INSTRUCTIONS' | 'EXAM' | 'SUBMITTED'
@@ -69,6 +69,8 @@ export default function App() {
   });
 
   const [initialLockState, setInitialLockState] = useState(null);
+  const [isRetake, setIsRetake] = useState(() => localStorage.getItem('cbt_is_retake') === '1');
+  const [sittingNumber, setSittingNumber] = useState(() => Number(localStorage.getItem('cbt_sitting_number')) || 1);
 
   const [timeRemaining, setTimeRemaining] = useState(() => {
     const saved = localStorage.getItem('cbt_time_remaining');
@@ -120,24 +122,57 @@ export default function App() {
     if (academicTerm) localStorage.setItem('cbt_academic_term', academicTerm);
     if (configId) localStorage.setItem('cbt_config_id', String(configId));
     if (calculatorMode) localStorage.setItem('cbt_calculator_mode', calculatorMode);
+    localStorage.setItem('cbt_is_retake', isRetake ? '1' : '0');
+    localStorage.setItem('cbt_sitting_number', String(sittingNumber || 1));
     if (questions.length > 0) localStorage.setItem('cbt_questions', JSON.stringify(questions));
     localStorage.setItem('cbt_duration_minutes', String(durationMinutes));
     if (completionInfo) localStorage.setItem('cbt_completion_info', JSON.stringify(completionInfo));
-  }, [stage, student, sessionId, subject, assessmentSlot, academicSession, academicTerm, configId, calculatorMode, questions, durationMinutes, completionInfo]);
+  }, [stage, student, sessionId, subject, assessmentSlot, academicSession, academicTerm, configId, calculatorMode, isRetake, sittingNumber, questions, durationMinutes, completionInfo]);
+
+  // Live refresh sync: always let /api/student/active-session override stale localStorage cbt_calculator_mode
+  useEffect(() => {
+    if ((stage !== 'EXAM' && stage !== 'INSTRUCTIONS') || (!student?.id && !student?.reg_number && !student?.registration_no)) {
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const reg = student?.reg_number || student?.registration_no || '';
+        const data = await getActiveSession(student?.id, reg);
+        if (cancelled || !data) return;
+        const activeSess = data.session || data.active_session || null;
+        const liveMode = String(data.calculatorMode || data.calculator_mode || activeSess?.calculatorMode || activeSess?.calculator_mode || '').trim().toLowerCase();
+        if (['none', 'basic', 'scientific'].includes(liveMode)) {
+          setCalculatorMode(liveMode);
+          try { localStorage.setItem('cbt_calculator_mode', liveMode); } catch (_) {}
+        }
+        if (activeSess?.lockState) {
+          setInitialLockState(activeSess.lockState);
+        }
+      } catch (_) {}
+    })();
+    return () => { cancelled = true; };
+  }, [stage, student?.id, student?.reg_number, student?.registration_no]);
 
   // Step 1: Login Success -> Navigate to Full-Screen Student Dashboard
-  const handleLoginSuccess = ({ student: std, sessionId: sessId, savedAnswers: sAns }) => {
+  const handleLoginSuccess = ({ student: std, sessionId: sessId, savedAnswers: sAns, session: loginSession, term: loginTerm }) => {
+    const resolvedSession = loginSession || std?.session || academicSession || '2026/2027';
+    const resolvedTerm = loginTerm || std?.term || academicTerm || '1st Term';
     setStudent(std);
     setSessionId(sessId);
+    setAcademicSession(resolvedSession);
+    setAcademicTerm(resolvedTerm);
+    localStorage.setItem('cbt_academic_session', resolvedSession);
+    localStorage.setItem('cbt_academic_term', resolvedTerm);
     if (sAns && Object.keys(sAns).length > 0) {
       setAnswers(prev => ({ ...sAns, ...prev }));
     }
-    storageService.saveActiveSession({ student: std, sessionId: sessId, stage: 'DASHBOARD' });
+    storageService.saveActiveSession({ student: std, sessionId: sessId, stage: 'DASHBOARD', academicSession: resolvedSession, academicTerm: resolvedTerm });
     setStage('DASHBOARD');
   };
 
   // Step 2: Subject Selected on Dashboard -> Navigate to Pre-Exam Instructions
-  const handleSelectSubject = ({ subject: sub, sessionId: sId, questions: qList, durationMinutes: dMins, durationSeconds: dSecs, assessmentSlot: aSlot, session: aSession, term: aTerm, configId: cId, calculatorMode: calcMode, lockState: initialLock, savedAnswers: sAns }) => {
+  const handleSelectSubject = ({ subject: sub, sessionId: sId, questions: qList, durationMinutes: dMins, durationSeconds: dSecs, assessmentSlot: aSlot, session: aSession, term: aTerm, configId: cId, calculatorMode: calcMode, lockState: initialLock, savedAnswers: sAns, isResumed: resumedFlag = false, isRetake: retakeFlag = false, sittingNumber: sNum = 1 }) => {
     const validMinutes = Number(dMins) > 0 ? Number(dMins) : 15;
     const validSeconds = Number(dSecs) > 0 ? Number(dSecs) : validMinutes * 60;
     const resolvedSlot = aSlot || 'welcome_test';
@@ -155,6 +190,8 @@ export default function App() {
     if (cId) setConfigId(cId);
     setCalculatorMode(resolvedCalcMode);
     setInitialLockState(initialLock || null);
+    setIsRetake(Boolean(retakeFlag));
+    setSittingNumber(Number(sNum) || (retakeFlag ? 2 : 1));
     setQuestions(qList);
     setDurationMinutes(validMinutes);
     setTimeRemaining(validSeconds);
@@ -163,16 +200,27 @@ export default function App() {
     localStorage.setItem('cbt_academic_term', resolvedTerm);
     if (cId) localStorage.setItem('cbt_config_id', String(cId));
     localStorage.setItem('cbt_calculator_mode', resolvedCalcMode);
+    localStorage.setItem('cbt_is_retake', retakeFlag ? '1' : '0');
+    localStorage.setItem('cbt_sitting_number', String(Number(sNum) || (retakeFlag ? 2 : 1)));
     localStorage.setItem('cbt_duration_minutes', String(validMinutes));
     localStorage.setItem('cbt_time_remaining', String(validSeconds));
 
     const regNo = stdReg(student);
-    const cachedAns = storageService.getAnswers(regNo, sub);
-    const cachedFlg = storageService.getFlagged(regNo, sub);
-    const effectiveAns = { ...(sAns || {}), ...(cachedAns || {}) };
-
-    setAnswers(effectiveAns);
-    setFlagged(cachedFlg);
+    if (retakeFlag && !resumedFlag) {
+      // Fresh retake start: isolate Sitting 2 completely from Sitting 1 browser storage
+      storageService.clearAnswers(regNo, sub);
+      storageService.clearFlagged(regNo, sub);
+      localStorage.removeItem('cbt_answers');
+      localStorage.removeItem('cbt_flagged');
+      setAnswers({});
+      setFlagged({});
+    } else {
+      const cachedAns = storageService.getAnswers(regNo, sub);
+      const cachedFlg = storageService.getFlagged(regNo, sub);
+      const effectiveAns = { ...(sAns || {}), ...(cachedAns || {}) };
+      setAnswers(effectiveAns);
+      setFlagged(cachedFlg);
+    }
     setCurrentIndex(0);
     setStage('INSTRUCTIONS');
   };
@@ -195,6 +243,8 @@ export default function App() {
     localStorage.removeItem('cbt_academic_term');
     localStorage.removeItem('cbt_config_id');
     localStorage.removeItem('cbt_calculator_mode');
+    localStorage.removeItem('cbt_is_retake');
+    localStorage.removeItem('cbt_sitting_number');
     localStorage.removeItem('cbt_lock_frozen_state');
     localStorage.removeItem('cbt_questions');
     localStorage.removeItem('cbt_duration_minutes');
@@ -212,6 +262,8 @@ export default function App() {
     setConfigId(null);
     setCalculatorMode('basic');
     setInitialLockState(null);
+    setIsRetake(false);
+    setSittingNumber(1);
     setQuestions([]);
     setAnswers({});
     setFlagged({});
@@ -241,6 +293,8 @@ export default function App() {
     localStorage.removeItem('cbt_assessment_slot');
     localStorage.removeItem('cbt_config_id');
     localStorage.removeItem('cbt_calculator_mode');
+    localStorage.removeItem('cbt_is_retake');
+    localStorage.removeItem('cbt_sitting_number');
     localStorage.removeItem('cbt_lock_frozen_state');
     localStorage.removeItem('cbt_questions');
     localStorage.removeItem('cbt_duration_minutes');
@@ -251,6 +305,8 @@ export default function App() {
     localStorage.removeItem('cbt_completion_info');
     setCalculatorMode('basic');
     setInitialLockState(null);
+    setIsRetake(false);
+    setSittingNumber(1);
     if (student && sessionId) {
       storageService.saveActiveSession({ student, sessionId, stage: 'DASHBOARD' });
     }
@@ -282,6 +338,8 @@ export default function App() {
         <StudentDashboard
           student={student}
           sessionId={sessionId}
+          activeSession={academicSession}
+          activeTerm={academicTerm}
           onSelectSubject={handleSelectSubject}
           onLogout={resetSessionState}
         />
@@ -310,7 +368,13 @@ export default function App() {
           academicTerm={academicTerm}
           configId={configId}
           calculatorMode={calculatorMode}
+          onCalculatorModeChange={(mode) => {
+            setCalculatorMode(mode);
+            try { localStorage.setItem('cbt_calculator_mode', mode); } catch (_) {}
+          }}
           initialLockState={initialLockState}
+          isRetake={isRetake}
+          sittingNumber={sittingNumber}
           questions={questions}
           durationSeconds={timeRemaining}
           initialAnswers={answers}

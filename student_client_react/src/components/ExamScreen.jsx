@@ -19,7 +19,10 @@ export default function ExamScreen({
   academicTerm = '1st Term',
   configId = null,
   calculatorMode = 'basic',
+  onCalculatorModeChange = null,
   initialLockState = null,
+  isRetake = false,
+  sittingNumber = 1,
   questions,
   durationSeconds: initialDurationSeconds,
   initialAnswers = {},
@@ -28,11 +31,15 @@ export default function ExamScreen({
   onExamComplete,
 }) {
   const regNo = student?.reg_number || student?.registration_no || 'CANDIDATE';
-  const normalizedCalculatorMode = ['none', 'basic', 'scientific'].includes(
-    String(calculatorMode || 'basic').trim().toLowerCase()
-  )
-    ? String(calculatorMode || 'basic').trim().toLowerCase()
-    : 'basic';
+  const normalizeCalcModeValue = (rawMode) => {
+    const clean = String(rawMode || '').trim().toLowerCase();
+    return ['none', 'basic', 'scientific'].includes(clean) ? clean : 'basic';
+  };
+  const [activeCalculatorMode, setActiveCalculatorMode] = useState(() => normalizeCalcModeValue(calculatorMode));
+
+  useEffect(() => {
+    setActiveCalculatorMode(normalizeCalcModeValue(calculatorMode));
+  }, [calculatorMode]);
   
   // Hydrate initial state with storageService fallback for 100% crash recovery & server session resumption
   const cachedAnswers = storageService.getAnswers(regNo, subject);
@@ -147,12 +154,84 @@ export default function ExamScreen({
     setLockState(nextLock);
   }, []);
 
-  // Ensure calculator stays closed when policy is 'none'
-  useEffect(() => {
-    if (normalizedCalculatorMode === 'none') {
+  const applyLiveCalculatorMode = useCallback((nextMode) => {
+    const clean = String(nextMode || '').trim().toLowerCase();
+    if (!['none', 'basic', 'scientific'].includes(clean)) return;
+    setActiveCalculatorMode((prev) => (prev === clean ? prev : clean));
+    try {
+      localStorage.setItem('cbt_calculator_mode', clean);
+    } catch (_) {}
+    if (clean === 'none') {
       setIsCalculatorOpen(false);
     }
-  }, [normalizedCalculatorMode]);
+    if (typeof onCalculatorModeChange === 'function') {
+      onCalculatorModeChange(clean);
+    }
+  }, [onCalculatorModeChange]);
+
+  const handleCalculatorPolicySseUpdate = useCallback((policyEvent) => {
+    if (!policyEvent || typeof policyEvent !== 'object') return;
+
+    const normSub = (s) => {
+      const l = String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (l === 'english' || l === 'eng' || l === 'english language') return 'english language';
+      if (l === 'math' || l === 'maths' || l === 'mathematics') return 'mathematics';
+      if (l === 'phe' || l === 'p.h.e' || l === 'physical and health education' || l === 'physical & health education' || l === 'physical health education') return 'phe';
+      if (l === 'comp sci' || l === 'computer' || l === 'computer science' || l === 'computer studies') return 'computer studies';
+      if (l === 'agric' || l === 'agriculture' || l === 'agricultural science') return 'agricultural science';
+      if (l === 'sos' || l === 'social studies') return 'social studies';
+      if (l === 'crs' || l === 'christian religious studies' || l === 'crk' || l === 'crs/irs') return 'crs';
+      if (l === 'irs' || l === 'islamic religious studies' || l === 'irk') return 'irs';
+      if (l === 'basic tech' || l === 'basic technology') return 'basic technology';
+      if (l === 'bus studies' || l === 'business studies') return 'business studies';
+      if (l === 'home ec' || l === 'home econ' || l === 'home economics') return 'home economics';
+      return l;
+    };
+    const normSlot = (sl) => {
+      const clean = String(sl || '').trim().toLowerCase();
+      if (!clean) return 'midterm_ca';
+      if (clean.includes('welcome') || clean.includes('mock') || clean === '1' || clean.startsWith('1.')) return 'welcome_test';
+      if (clean.includes('mid-term') || clean.includes('midterm') || clean.includes('ca') || clean === '2' || clean.startsWith('2.')) return 'midterm_ca';
+      if (clean.includes('custom') || clean === '4' || clean.startsWith('4.')) return 'custom_assessment';
+      if (clean.includes('terminal') || clean.includes('examination') || clean.includes('exam') || clean === '3' || clean.startsWith('3.')) return 'examination';
+      return clean;
+    };
+    const getClassMatches = (rawCls) => {
+      const exact = String(rawCls || '').trim();
+      if (!exact) return new Set(['all']);
+      const stream = exact.replace(/\s+(Gold|Silver|Diamond|Green|Blue|Red|Yellow|Purple|Bronze|Ruby|Emerald|Pearl|[A-D])$/i, '').trim();
+      const base = stream.replace(/\s+(Science|Art|Commercial)$/i, '').trim();
+      return new Set([exact.toLowerCase(), stream.toLowerCase(), base.toLowerCase(), 'all'].filter(Boolean));
+    };
+
+    const currentSub = typeof subject === 'string' ? subject : (subject?.subject || subject?.name || '');
+    const evtSub = normSub(policyEvent.subject);
+    if (evtSub && normSub(currentSub) !== evtSub) return;
+
+    const evtSlot = normSlot(policyEvent.assessmentSlot || policyEvent.assessmentType || policyEvent.slot);
+    if (normSlot(assessmentSlot) !== evtSlot) return;
+
+    const evtSession = String(policyEvent.session || '').trim().toLowerCase();
+    if (evtSession && academicSession && evtSession !== String(academicSession).trim().toLowerCase()) return;
+
+    const evtTerm = String(policyEvent.term || '').trim().toLowerCase();
+    if (evtTerm && academicTerm && evtTerm !== String(academicTerm).trim().toLowerCase()) return;
+
+    const evtClass = String(policyEvent.className || policyEvent.class || 'ALL').trim().toLowerCase();
+    const studentClassSet = getClassMatches(student?.class);
+    if (!studentClassSet.has(evtClass)) return;
+
+    // Apply immediately for responsive UI, then confirm exact specificity hierarchy via heartbeat
+    applyLiveCalculatorMode(policyEvent.calculatorMode || policyEvent.calculator_mode);
+    heartbeatService.pingNow();
+  }, [subject, assessmentSlot, academicSession, academicTerm, student?.class, applyLiveCalculatorMode]);
+
+  // Ensure calculator stays closed when policy is 'none'
+  useEffect(() => {
+    if (activeCalculatorMode === 'none') {
+      setIsCalculatorOpen(false);
+    }
+  }, [activeCalculatorMode]);
 
   // Block all keyboard shortcuts and context menu while exam screen is locked
   useEffect(() => {
@@ -226,6 +305,8 @@ export default function ExamScreen({
     subjectId: subject,
     subjectName: subject,
     classId: student?.class,
+    session: academicSession,
+    term: academicTerm,
     assessment_slot: assessmentSlot,
     assessmentSlot: assessmentSlot,
     slot: assessmentSlot,
@@ -236,13 +317,14 @@ export default function ExamScreen({
     status: 'LIVE',
   };
 
-  // 2. Dynamic 5-Second Workstation Heartbeat & Live Sync + Instant SSE Lock Subscription
+  // 2. Dynamic 5-Second Workstation Heartbeat & Live Sync + Instant SSE Lock & Calculator Policy Subscription
   useEffect(() => {
     if (!student?.id) return;
 
     heartbeatService.startHeartbeat({
       getPayload: () => liveTelemetryRef.current,
       onLockStateChange: handleIncomingLockState,
+      onCalculatorModeChange: applyLiveCalculatorMode,
       intervalMs: 5000,
     });
 
@@ -251,13 +333,14 @@ export default function ExamScreen({
       studentId: student?.id,
       sessionId,
       onLockStateChange: handleIncomingLockState,
+      onCalculatorPolicyUpdate: handleCalculatorPolicySseUpdate,
     });
 
     return () => {
       heartbeatService.stopHeartbeat();
       unsubscribeSse();
     };
-  }, [student?.id, regNo, subject, sessionId, handleIncomingLockState]);
+  }, [student?.id, regNo, subject, sessionId, handleIncomingLockState, applyLiveCalculatorMode, handleCalculatorPolicySseUpdate]);
 
   // Anti-Cheat Window Blur / Tab Switch Security Telemetry
   useEffect(() => {
@@ -271,6 +354,8 @@ export default function ExamScreen({
           student_name: student?.first_name ? `${student.surname}, ${student.first_name}` : student?.surname,
           subject: subject,
           class_tier: student?.class,
+          session: academicSession,
+          term: academicTerm,
           assessment_slot: assessmentSlot,
           current_question: currentIndex,
           total_questions: totalQuestions,
@@ -325,6 +410,9 @@ export default function ExamScreen({
         studentId: student?.id,
         regNumber: regNo,
         subject: subjectName,
+        assessmentSlot: assessmentSlot || 'welcome_test',
+        session: academicSession || '2026/2027',
+        term: academicTerm || '1st Term',
         questionId: qId,
         selectedOption: optionKey,
         answers: newAnswers,
@@ -346,6 +434,9 @@ export default function ExamScreen({
         studentId: student?.id,
         regNumber: regNo,
         subject: subjectName,
+        assessmentSlot: assessmentSlot || 'welcome_test',
+        session: academicSession || '2026/2027',
+        term: academicTerm || '1st Term',
         questionId: qId,
         selectedOption: null,
         answers: newAnswers,
@@ -500,6 +591,11 @@ export default function ExamScreen({
             <div className="flex items-center gap-2">
               <span className="text-[11px] font-extrabold text-white/90 tracking-wider">OFFLINE CBT EXAM PORTAL</span>
               <span className="px-1.5 py-0.5 bg-white/25 rounded text-[10px] font-bold text-white uppercase">{subject}</span>
+              {isRetake && (
+                <span className="px-1.5 py-0.5 bg-amber-300 text-amber-950 rounded text-[10px] font-extrabold uppercase">
+                  Sitting #{sittingNumber || 2}
+                </span>
+              )}
             </div>
           </div>
           <div className="sm:hidden">
@@ -550,17 +646,17 @@ export default function ExamScreen({
           </div>
 
           {/* Header Calculator Trigger (Hidden/Disabled when calculatorMode === 'none') */}
-          {normalizedCalculatorMode !== 'none' && (
+          {activeCalculatorMode !== 'none' && (
             <button
               onClick={() => {
                 if (!isScreenLocked) setIsCalculatorOpen(!isCalculatorOpen);
               }}
               disabled={isScreenLocked}
               className="p-2.5 bg-white/20 hover:bg-white/30 disabled:opacity-50 text-white rounded-xl transition-colors flex items-center gap-1.5 text-xs font-bold cursor-pointer"
-              title={normalizedCalculatorMode === 'scientific' ? 'Open Scientific Calculator' : 'Open Basic Calculator'}
+              title={activeCalculatorMode === 'scientific' ? 'Open Scientific Calculator' : 'Open Basic Calculator'}
             >
               <Calculator className="w-4 h-4 text-white" />
-              <span className="hidden sm:inline">{normalizedCalculatorMode === 'scientific' ? 'Sci Calc' : 'Calc'}</span>
+              <span className="hidden sm:inline">{activeCalculatorMode === 'scientific' ? 'Sci Calc' : 'Calc'}</span>
             </button>
           )}
 
@@ -816,8 +912,8 @@ export default function ExamScreen({
 
       {/* Popover Calculator Modal (3-mode policy gated) */}
       <CalculatorModal
-        isOpen={isCalculatorOpen && !isScreenLocked && normalizedCalculatorMode !== 'none'}
-        mode={normalizedCalculatorMode}
+        isOpen={isCalculatorOpen && !isScreenLocked && activeCalculatorMode !== 'none'}
+        mode={activeCalculatorMode}
         onClose={() => setIsCalculatorOpen(false)}
       />
 

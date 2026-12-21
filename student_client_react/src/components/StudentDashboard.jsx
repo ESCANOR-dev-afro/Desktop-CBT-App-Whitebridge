@@ -1,12 +1,17 @@
 import React, { useState, useEffect } from 'react';
 import { User, LogOut, Clock, FileText, CheckCircle2, Play, RefreshCw, AlertTriangle, ShieldCheck, BookOpen, Lock, Hourglass } from 'lucide-react';
 import { getAssignedPapers, getExamQuestions, getSubjects } from '../api';
+import storageService from '../services/storageService';
 
-export default function StudentDashboard({ student, sessionId, onSelectSubject, onLogout }) {
+export default function StudentDashboard({ student, sessionId, activeSession, activeTerm, onSelectSubject, onLogout }) {
   const [assignedExams, setAssignedExams] = useState([]);
   const [loading, setLoading] = useState(true);
   const [fetchingSubject, setFetchingSubject] = useState(null);
   const [errorModal, setErrorModal] = useState(null);
+  const [activeContext, setActiveContext] = useState(() => ({
+    session: student?.session || activeSession || localStorage.getItem('cbt_academic_session') || '2026/2027',
+    term: student?.term || activeTerm || localStorage.getItem('cbt_academic_term') || '1st Term'
+  }));
 
   const surname = (student?.surname || '').toUpperCase();
   const firstName = student?.first_name || '';
@@ -19,6 +24,15 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
     try {
       if (student?.id || student?.reg_number || student?.registration_no) {
         const res = await getAssignedPapers(student?.id, student?.reg_number || student?.registration_no, studentClass);
+        if (res?.session || res?.term) {
+          const nextSession = res.session || activeContext.session;
+          const nextTerm = res.term || activeContext.term;
+          setActiveContext({ session: nextSession, term: nextTerm });
+          try {
+            localStorage.setItem('cbt_academic_session', nextSession);
+            localStorage.setItem('cbt_academic_term', nextTerm);
+          } catch (_) {}
+        }
         const paperList = res?.exams || res?.activeExams || res?.data || res?.papers || res?.subjects;
         if (res && res.success && Array.isArray(paperList)) {
           setAssignedExams(paperList);
@@ -49,8 +63,8 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
     if (isSubmitted) return;
 
     const slot = exam.assessment_slot || exam.slot_name || exam.slot || 'welcome_test';
-    const paperSession = exam.session || exam.academic_session || '2026/2027';
-    const paperTerm = exam.term || '1st Term';
+    const paperSession = exam.session || exam.academic_session || activeContext.session || '2026/2027';
+    const paperTerm = exam.term || activeContext.term || '1st Term';
 
     setFetchingSubject(subjectName);
     setErrorModal(null);
@@ -59,17 +73,31 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
       const res = await getExamQuestions(
         subjectName,
         student?.id,
-        sessionId,
+        exam.sessionId || sessionId,
         studentClass,
         paperSession,
         paperTerm,
-        slot
+        slot,
+        regNumber
       );
 
       if (!res || !res.success || !res.questions || res.questions.length === 0) {
         setFetchingSubject(null);
         setErrorModal(subjectName);
         return;
+      }
+
+      const isRetakeFlow = Boolean(res.is_retake || exam.isRetake || exam.is_retake || exam.retakeAllowed);
+      const isResumedFlow = Boolean(res.is_resumed || res.status === 'RESUMED');
+      if (isRetakeFlow && !isResumedFlow) {
+        // Ensure Sitting 2 starts completely clean without Sitting 1 local answers
+        storageService.clearAnswers(regNumber, subjectName);
+        storageService.clearFlagged(regNumber, subjectName);
+        try {
+          localStorage.removeItem('cbt_answers');
+          localStorage.removeItem('cbt_flagged');
+          localStorage.removeItem('cbt_lock_frozen_state');
+        } catch (_) {}
       }
 
       const durationInMinutes = Number(
@@ -103,7 +131,7 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
 
       onSelectSubject({
         subject: subjectName,
-        sessionId: res.session_id || sessionId,
+        sessionId: res.session_id || exam.sessionId || sessionId,
         assessmentSlot: slot,
         session: paperSession,
         term: paperTerm,
@@ -114,7 +142,9 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
         durationMinutes: durationInMinutes,
         durationSeconds: durationInSeconds,
         savedAnswers: res.saved_answers || res.answers || null,
-        isResumed: Boolean(res.is_resumed || res.status === 'RESUMED'),
+        isResumed: isResumedFlow,
+        isRetake: isRetakeFlow,
+        sittingNumber: Number(res.sitting_number || exam.sittingNumber || (isRetakeFlow ? 2 : 1)),
       });
 
     } catch (err) {
@@ -184,6 +214,9 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
                 <span>📄</span> Class: <strong className="text-amber-200 dark:text-orange-400 font-bold">{studentClass}</strong>
               </span>
               <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white/20 dark:bg-slate-950/60 backdrop-blur-md border border-white/30 dark:border-slate-800 text-white dark:text-slate-200 rounded-full shadow-xs">
+                <span>🗓️</span> Term: <strong className="text-amber-100 dark:text-amber-300 font-bold">{activeContext.session} &bull; {activeContext.term}</strong>
+              </span>
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white/20 dark:bg-slate-950/60 backdrop-blur-md border border-white/30 dark:border-slate-800 text-white dark:text-slate-200 rounded-full shadow-xs">
                 <span>🛡️</span> Status: <strong className="text-emerald-200 dark:text-emerald-400 font-bold">Verified Student</strong>
               </span>
             </div>
@@ -223,62 +256,75 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
           ) : assignedExams.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center shadow-sm max-w-xl mx-auto mt-6">
               <h3 className="text-lg font-bold text-slate-800 dark:text-white">No Active Exam Papers</h3>
-              <p className="text-xs text-slate-500 mt-1">No examination is currently active for your class. Kindly reach out to your exam invigilator/admin.</p>
+              <p className="text-xs text-slate-500 mt-1">No examination is currently active for your class in <strong>{activeContext.term}</strong> ({activeContext.session}). Kindly reach out to your exam invigilator/admin.</p>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5 mt-6 max-w-4xl mx-auto">
               {assignedExams.map((exam) => {
                 const isSubmitted = exam.status === 'SUBMITTED' || exam.status === 'COMPLETED' || exam.isSubmitted === true;
                 const isInProgress = !isSubmitted && (exam.status === 'IN_PROGRESS' || exam.status === 'active' || exam.hasActiveSession === true);
+                const isRetake = Boolean(exam.isRetake || exam.is_retake || exam.retakeAllowed);
+                const sittingNum = Number(exam.sittingNumber || exam.sitting_number || 2);
                 const subName = exam.subject || exam.name || 'Subject Paper';
                 const isBusy = fetchingSubject === subName;
 
                 return (
                   <div 
                     key={exam.config_id || exam.id} 
-                    className={`p-6 rounded-2xl border transition-all ${
+                    className={`flex flex-col h-full p-6 rounded-2xl border transition-all ${
                       isSubmitted 
                         ? 'bg-slate-50/90 dark:bg-slate-900/60 border-slate-200 dark:border-slate-800' 
                         : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 shadow-sm hover:border-orange-500/40'
                     }`}
                   >
-                    <div className="flex items-center justify-between mb-4">
-                      <div className="flex items-center gap-3">
-                        <div className={`w-10 h-10 rounded-xl flex items-center justify-center text-lg ${isSubmitted ? 'bg-slate-200 text-slate-500' : 'bg-orange-50 dark:bg-orange-950/50 text-orange-600'}`}>
+                    <div className="flex items-center justify-between gap-3 mb-4">
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <div className={`w-10 h-10 rounded-xl flex items-center justify-center text-lg shrink-0 ${isSubmitted ? 'bg-slate-200 text-slate-500' : 'bg-orange-50 dark:bg-orange-950/50 text-orange-600'}`}>
                           📖
                         </div>
-                        <div>
-                          <h4 className="font-bold text-base text-slate-900 dark:text-white">{exam.subject || exam.name}</h4>
-                          <p className="text-xs text-slate-500">{exam.slot_name || exam.assessment_slot || 'Standard Assessment'}</p>
+                        <div className="min-w-0 flex-1">
+                          <h4 className="font-bold text-base text-slate-900 dark:text-white leading-snug">{exam.subject || exam.name}</h4>
+                          <p className="text-xs text-slate-500 truncate">{exam.slot_name || exam.assessment_slot || 'Standard Assessment'}</p>
                         </div>
                       </div>
                       
                       {/* Status Pill */}
-                      {isSubmitted ? (
-                        <span className="text-[11px] font-bold px-3 py-1 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-800">
-                          ✓ SUBMITTED
-                        </span>
-                      ) : isInProgress ? (
-                        <span className="text-[11px] font-bold px-3 py-1 rounded-full bg-orange-100 dark:bg-orange-950/60 text-orange-800 dark:text-orange-400 border border-orange-300 dark:border-orange-800">
-                          • IN PROGRESS
-                        </span>
-                      ) : (
-                        <span className="text-[11px] font-bold px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-                          • AVAILABLE
-                        </span>
-                      )}
+                      <div className="shrink-0">
+                        {isSubmitted ? (
+                          <span className="inline-flex items-center whitespace-nowrap shrink-0 text-[11px] font-bold px-3 py-1 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-800">
+                            ✓ SUBMITTED
+                          </span>
+                        ) : isInProgress ? (
+                          <span className="inline-flex items-center whitespace-nowrap shrink-0 text-[11px] font-bold px-3 py-1 rounded-full bg-orange-100 dark:bg-orange-950/60 text-orange-800 dark:text-orange-400 border border-orange-300 dark:border-orange-800">
+                            • IN PROGRESS
+                          </span>
+                        ) : isRetake ? (
+                          <span className="inline-flex items-center whitespace-nowrap shrink-0 text-[11px] font-extrabold px-3 py-1 rounded-full bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
+                            ↻ RETAKE READY
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center whitespace-nowrap shrink-0 text-[11px] font-bold px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                            • AVAILABLE
+                          </span>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-4 text-xs text-slate-500 mb-6">
+                    <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 mb-6">
                       <span>⏱ {Number(exam.duration_minutes ?? exam.duration ?? exam.durationMinutes ?? exam.exam_duration ?? exam.time_limit ?? exam.allocated_time ?? 15)} mins</span>
                       <span>📝 {exam.total_questions || exam.questions_count || exam.question_count || exam.custom_count || 30} Questions</span>
+                      {isRetake && !isSubmitted && (
+                        <span className="font-semibold text-amber-700 dark:text-amber-400">
+                          • Sitting #{sittingNum}
+                        </span>
+                      )}
                     </div>
 
                     {/* Action Button */}
                     {isSubmitted ? (
                       <button 
                         disabled 
-                        className="w-full py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-500 font-bold text-xs cursor-not-allowed flex items-center justify-center gap-2"
+                        className="w-full mt-auto py-2.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-500 font-bold text-xs cursor-not-allowed flex items-center justify-center gap-2"
                       >
                         ✓ EXAMINATION COMPLETED
                       </button>
@@ -286,7 +332,7 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
                       <button 
                         onClick={() => handleStartExam(exam)}
                         disabled={isBusy}
-                        className="w-full py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 active:bg-orange-800 text-white font-bold text-xs shadow-md shadow-orange-600/20 transition flex items-center justify-center gap-2 cursor-pointer"
+                        className="w-full mt-auto py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 active:bg-orange-800 text-white font-bold text-xs shadow-md shadow-orange-600/20 transition flex items-center justify-center gap-2 cursor-pointer"
                       >
                         {isBusy ? (
                           <>
@@ -295,7 +341,11 @@ export default function StudentDashboard({ student, sessionId, onSelectSubject, 
                           </>
                         ) : (
                           <>
-                            <span>{isInProgress ? 'RESUME EXAM' : 'START EXAM'}</span>
+                            <span>
+                              {isInProgress
+                                ? (isRetake ? `RESUME SITTING #${sittingNum}` : 'RESUME EXAM')
+                                : (isRetake ? `START ${sittingNum === 2 ? '2ND SITTING' : `SITTING #${sittingNum}`}` : 'START EXAM')}
+                            </span>
                             <span>&rarr;</span>
                           </>
                         )}

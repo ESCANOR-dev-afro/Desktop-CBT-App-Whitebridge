@@ -30,7 +30,7 @@ function normalizeSubjectName(rawSubject) {
     if (lower === 'crs' || lower === 'christian religious studies' || lower === 'crk' || lower === 'crs/irs') return 'CRS';
     if (lower === 'irs' || lower === 'islamic religious studies' || lower === 'irk') return 'IRS';
     if (lower === 'basic tech' || lower === 'basic technology') return 'Basic Technology';
-    if (lower === 'phe' || lower === 'physical and health education' || lower === 'physical & health education') return 'PHE';
+    if (lower === 'phe' || lower === 'p.h.e' || lower === 'physical and health education' || lower === 'physical & health education' || lower === 'physical health education') return 'PHE';
     if (lower === 'bus studies' || lower === 'business studies') return 'Business Studies';
     if (lower === 'home ec' || lower === 'home econ' || lower === 'home economics') return 'Home Economics';
     if (lower === 'account' || lower === 'accounting' || lower === 'financial accounting') return 'Financial Accounting';
@@ -50,8 +50,10 @@ function normalizeSubjectName(rawSubject) {
 function normalizeSlot(rawSlot) {
     const clean = String(rawSlot || 'midterm_ca').trim().toLowerCase();
     if (!clean) return 'midterm_ca';
-    if (clean === 'terminal_exam' || clean === 'terminal' || clean === 'exam') return 'examination';
-    if (clean === 'custom_exam' || clean === 'custom') return 'custom_assessment';
+    if (clean.includes('welcome') || clean.includes('mock') || clean === '1' || clean.startsWith('1.') || clean.startsWith('1 -') || clean.startsWith('1:')) return 'welcome_test';
+    if (clean.includes('mid-term') || clean.includes('midterm') || clean.includes('mid_term') || clean === 'ca' || clean === 'ca_test' || clean === '2' || clean.startsWith('2.') || clean.startsWith('2 -') || clean.startsWith('2:')) return 'midterm_ca';
+    if (clean.includes('custom') || clean === '4' || clean.startsWith('4.') || clean.startsWith('4 -') || clean.startsWith('4:')) return 'custom_assessment';
+    if (clean.includes('terminal') || clean.includes('examination') || clean.includes('exam') || clean === '3' || clean.startsWith('3.') || clean.startsWith('3 -') || clean.startsWith('3:')) return 'examination';
     return clean;
 }
 

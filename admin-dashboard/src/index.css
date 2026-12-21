@@ -73,7 +73,7 @@ body.light {
 @media print {
   @page {
     size: A4 portrait;
-    margin: 12mm;
+    margin: 0;
   }
 
   html, body {
@@ -84,6 +84,8 @@ body.light {
     height: auto !important;
     margin: 0 !important;
     padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
   body * {
@@ -103,8 +105,9 @@ body.light {
     left: 0 !important;
     top: 0 !important;
     width: 100% !important;
+    box-sizing: border-box !important;
     margin: 0 !important;
-    padding: 10px !important;
+    padding: 12mm 14mm !important;
     background: #ffffff !important;
     color: #000000 !important;
     display: block !important;
@@ -117,6 +120,11 @@ body.light {
   table {
     border-collapse: collapse !important;
     width: 100% !important;
+  }
+
+  tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
   }
 
   th, td {

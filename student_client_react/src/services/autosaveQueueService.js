@@ -133,8 +133,11 @@ class AutosaveQueueService {
       subject_name: payload.subject,
       question_id: payload.questionId || payload.question_id,
       questionId: payload.questionId || payload.question_id,
-      selected_option: payload.selectedOption || payload.selected_option,
-      selectedOption: payload.selectedOption || payload.selected_option,
+      selected_option: payload.selectedOption !== undefined ? payload.selectedOption : payload.selected_option,
+      selectedOption: payload.selectedOption !== undefined ? payload.selectedOption : payload.selected_option,
+      assessment_slot: payload.assessmentSlot || payload.assessment_slot || undefined,
+      session: payload.session || undefined,
+      term: payload.term || undefined,
       timestamp: payload.timestamp || Date.now(),
       sessionId: sessId,
     };
@@ -189,10 +192,13 @@ class AutosaveQueueService {
             regNumber: first.regNumber || first.reg_number,
             reg_number: first.regNumber || first.reg_number,
             subject: first.subject || first.subject_name,
+            assessment_slot: first.assessment_slot || undefined,
+            session: first.session || undefined,
+            term: first.term || undefined,
             sessionId: first.sessionId,
             answers: batch.map(b => ({
               question_id: b.question_id || b.questionId,
-              selected_option: b.selected_option || b.selectedOption,
+              selected_option: b.selected_option !== undefined ? b.selected_option : b.selectedOption,
             })),
           };
 

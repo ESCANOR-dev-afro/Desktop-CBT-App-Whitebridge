@@ -8,6 +8,12 @@ import { getApiBaseUrl } from '../api';
 
 let heartbeatTimer = null;
 let isTransmitting = false;
+let currentSendPing = null;
+
+function normalizeCalcMode(rawMode) {
+  const clean = String(rawMode || '').trim().toLowerCase();
+  return ['none', 'basic', 'scientific'].includes(clean) ? clean : null;
+}
 
 export const heartbeatService = {
   /**
@@ -15,10 +21,12 @@ export const heartbeatService = {
    * @param {Object} config Configuration object
    * @param {Function} config.getPayload Callback function returning current live metrics
    * @param {Function} [config.onLockStateChange] Optional callback receiving authoritative lockState
+   * @param {Function} [config.onCalculatorModeChange] Optional callback receiving authoritative calculatorMode
    * @param {number} [config.intervalMs=5000] Ping frequency in milliseconds (default: 5000ms)
    */
-  startHeartbeat: ({ getPayload, onLockStateChange, intervalMs = 5000 }) => {
+  startHeartbeat: ({ getPayload, onLockStateChange, onCalculatorModeChange, intervalMs = 5000 }) => {
     heartbeatService.stopHeartbeat();
+    let lastReportedCalcMode = null;
 
     const sendPing = async () => {
       if (isTransmitting) return;
@@ -48,6 +56,13 @@ export const heartbeatService = {
           if (data && data.lockState && typeof onLockStateChange === 'function') {
             onLockStateChange(data.lockState);
           }
+          const incomingMode = normalizeCalcMode(data?.calculatorMode || data?.calculator_mode);
+          if (incomingMode && incomingMode !== lastReportedCalcMode) {
+            lastReportedCalcMode = incomingMode;
+            if (typeof onCalculatorModeChange === 'function') {
+              onCalculatorModeChange(incomingMode);
+            }
+          }
         }
       } catch (err) {
         console.warn('⚠️ heartbeatService: Background ping error (retrying next interval):', err.message);
@@ -55,6 +70,8 @@ export const heartbeatService = {
         isTransmitting = false;
       }
     };
+
+    currentSendPing = sendPing;
 
     // Immediate initial ping
     sendPing();
@@ -64,9 +81,19 @@ export const heartbeatService = {
   },
 
   /**
-   * Subscribes to immediate Server-Sent Events (SSE) lock/unlock pushes on port 3000.
+   * Triggers an out-of-band immediate heartbeat ping when SSE policy events arrive.
    */
-  subscribeWorkstationEvents: ({ regNumber, studentId, sessionId, onLockStateChange }) => {
+  pingNow: () => {
+    if (typeof currentSendPing === 'function') {
+      return currentSendPing();
+    }
+    return Promise.resolve();
+  },
+
+  /**
+   * Subscribes to immediate Server-Sent Events (SSE) lock/unlock and calculator policy pushes on port 3000.
+   */
+  subscribeWorkstationEvents: ({ regNumber, studentId, sessionId, onLockStateChange, onCalculatorPolicyUpdate }) => {
     if (typeof EventSource === 'undefined') {
       return () => {};
     }
@@ -86,9 +113,19 @@ export const heartbeatService = {
           }
         } catch (_) {}
       };
+      const handleCalculatorPolicyEvent = (evt) => {
+        try {
+          const parsed = JSON.parse(evt.data);
+          if (parsed && typeof onCalculatorPolicyUpdate === 'function') {
+            onCalculatorPolicyUpdate(parsed);
+          }
+        } catch (_) {}
+      };
       es.addEventListener('lock_state', handleLockEvent);
+      es.addEventListener('CALCULATOR_POLICY_UPDATED', handleCalculatorPolicyEvent);
       return () => {
         es.removeEventListener('lock_state', handleLockEvent);
+        es.removeEventListener('CALCULATOR_POLICY_UPDATED', handleCalculatorPolicyEvent);
         es.close();
       };
     } catch (_) {
@@ -104,6 +141,7 @@ export const heartbeatService = {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
+    currentSendPing = null;
     isTransmitting = false;
   },
 

@@ -68,6 +68,8 @@ export default function LoginScreen({ onLoginSuccess, errorMessage }) {
           status: data.status,
           isResumed: Boolean(data.is_resumed || data.status === 'RESUMED'),
           savedAnswers: data.saved_answers || data.answers || null,
+          session: data.session || data.student?.session || null,
+          term: data.term || data.student?.term || null,
         });
       } else {
         const targetField = data.field || 'general';

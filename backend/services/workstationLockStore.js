@@ -397,6 +397,34 @@ class WorkstationLockStore {
             }
         }
     }
+
+    /**
+     * Broadcasts a live calculator policy change event across active SSE connections.
+     */
+    broadcastCalculatorPolicyUpdate(policyEntry) {
+        if (!policyEntry || typeof policyEntry !== 'object') return 0;
+        const payload = {
+            type: 'CALCULATOR_POLICY_UPDATED',
+            session: policyEntry.session || '2026/2027',
+            term: policyEntry.term || '1st Term',
+            className: policyEntry.class || policyEntry.className || 'ALL',
+            class: policyEntry.class || policyEntry.className || 'ALL',
+            subject: policyEntry.subject || '',
+            assessmentSlot: policyEntry.assessmentType || policyEntry.assessmentSlot || 'midterm_ca',
+            calculatorMode: policyEntry.calculatorMode || 'basic',
+            updatedAt: policyEntry.updatedAt || new Date().toISOString()
+        };
+        let sentCount = 0;
+        for (const sub of this.subscribers) {
+            try {
+                sub.res.write(`event: CALCULATOR_POLICY_UPDATED\ndata: ${JSON.stringify(payload)}\n\n`);
+                sentCount++;
+            } catch (_) {
+                this.subscribers.delete(sub);
+            }
+        }
+        return sentCount;
+    }
 }
 
 module.exports = new WorkstationLockStore();

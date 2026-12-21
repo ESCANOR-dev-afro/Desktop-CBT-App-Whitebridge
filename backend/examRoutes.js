@@ -13,6 +13,12 @@ const workstationManager = require('./services/workstationManager');
 const questionCache = require('./services/questionCache');
 const calculatorPolicyService = require('./services/calculatorPolicyService');
 const workstationLockStore = require('./services/workstationLockStore');
+const examRetakeService = require('./services/examRetakeService');
+const {
+    resolveTermContext,
+    filterStudentExamSessionsByTerm,
+    normalizeSlotAlias
+} = require('./services/termContextHelper');
 
 /**
  * Utility helper to run SQL SELECT queries returning multiple rows as a Promise.
@@ -235,7 +241,7 @@ async function resolveExamConfig(studentClass, subject, session = '2026/2027', t
         const rawTrimmed = (subject || '').trim();
 
         let sql = `
-            SELECT duration_minutes, is_active, preset_mode, custom_count, shuffle_questions, shuffle_options
+            SELECT id AS config_id, duration_minutes, is_active, preset_mode, custom_count, shuffle_questions, shuffle_options
             FROM assessment_configs
             WHERE session = ? AND term = ? AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment')) AND (LOWER(subject) = LOWER(?) OR LOWER(subject) = LOWER(?))
         `;
@@ -257,6 +263,7 @@ async function resolveExamConfig(studentClass, subject, session = '2026/2027', t
             }
             const dur = Number(row.duration_minutes);
             return {
+                config_id: row.config_id || null,
                 duration_minutes: !isNaN(dur) && dur > 0 ? dur : 15,
                 is_active: row.is_active === 1,
                 assessment_mode: (preset === 'terminal_exam' || preset === 'examination') ? 'EXAM' : (preset === 'custom' ? 'CUSTOM' : 'TEST'),
@@ -350,8 +357,13 @@ router.get('/available-assessments', async (req, res, next) => {
             }
         }
 
-        const currentSession = req.query.session || '2026/2027';
-        const currentTerm = req.query.term || '1st Term';
+        const termCtx = await resolveTermContext(dbGet, {
+            session: req.query.session,
+            term: req.query.term,
+            termId: req.query.term_id || req.query.termId
+        });
+        const currentSession = termCtx.session;
+        const currentTerm = termCtx.term;
 
         const slots = [
             { slot: 'welcome_test', title: 'Welcome / Platform Mock Test' },
@@ -413,9 +425,18 @@ router.get('/questions/:subject', async (req, res, next) => {
         const studentId = req.query.student_id || req.query.studentId || null;
         const sessionIdParam = req.query.session_id || req.query.sessionId || null;
         const classScope = req.query.class ? req.query.class.trim() : null;
-        const academicSession = req.query.session || '2026/2027';
-        const academicTerm = req.query.term || '1st Term';
-        const assessmentSlot = (req.query.assessment_slot || req.query.assessmentSlot || req.query.slot) ? String(req.query.assessment_slot || req.query.assessmentSlot || req.query.slot).trim() : 'midterm_ca';
+
+        const termCtx = await resolveTermContext(dbGet, {
+            session: req.query.session,
+            term: req.query.term,
+            termId: req.query.term_id || req.query.termId
+        });
+        const academicSession = termCtx.session;
+        const academicTerm = termCtx.term;
+        const academicTermId = termCtx.termId;
+        const assessmentSlot = examRetakeService.normalizeSlot(
+            req.query.assessment_slot || req.query.assessmentSlot || req.query.slot || 'midterm_ca'
+        );
 
         if (!subject) {
             return res.status(400).json({
@@ -427,31 +448,129 @@ router.get('/questions/:subject', async (req, res, next) => {
         const canonicalSubject = normalizeSubjectName(subject);
         const normalizedSubject = canonicalSubject || subject.trim();
 
-        // Look up student class dynamically if student_id is provided
+        // Look up student class & registration_no dynamically if student_id is provided
         let targetClass = classScope;
-        if (!targetClass && studentId) {
-            const studentRec = await dbGet(`SELECT class FROM students WHERE id = ?`, [studentId]);
-            if (studentRec && studentRec.class) {
-                targetClass = studentRec.class.trim();
+        let targetRegNumber = String(req.query.reg_number || req.query.registration_no || req.query.regNo || '').trim().toUpperCase();
+        if (studentId && (!targetClass || !targetRegNumber)) {
+            const studentRec = await dbGet(`SELECT class, COALESCE(registration_no, reg_number) AS reg_number FROM students WHERE id = ?`, [studentId]);
+            if (studentRec) {
+                if (!targetClass && studentRec.class) targetClass = studentRec.class.trim();
+                if (!targetRegNumber && studentRec.reg_number) targetRegNumber = String(studentRec.reg_number).trim().toUpperCase();
             }
         }
 
         const examConfig = await resolveExamConfig(targetClass, normalizedSubject, academicSession, academicTerm, assessmentSlot);
 
-        // Check if candidate already submitted this specific subject & slot
+        // 0. Check Zero-DB examRetakeService before SQLite session gating
+        let retakeRec = targetRegNumber
+            ? examRetakeService.getRecord({
+                session: academicSession,
+                term: academicTerm,
+                subject: normalizedSubject,
+                assessmentSlot,
+                regNumber: targetRegNumber
+            })
+            : null;
+        if (!retakeRec && sessionIdParam && examRetakeService.isRetakeSessionId(sessionIdParam)) {
+            retakeRec = examRetakeService.getRecordByRetakeSessionId(sessionIdParam);
+        }
+
+        if (retakeRec && retakeRec.activeRetakeSession) {
+            const activeRetake = retakeRec.activeRetakeSession;
+            const durationMinutes = Number(activeRetake.durationMinutes || examConfig?.duration_minutes || 15);
+            const node = workstationManager.resolveNode(req);
+            const clientIp = node?.ip || workstationManager.extractClientIp(req);
+            try {
+                workstationManager.recordHeartbeat(req, {
+                    student_id: studentId || retakeRec.studentId,
+                    student_reg: retakeRec.regNumber || targetRegNumber,
+                    session_id: activeRetake.retakeSessionId,
+                    subject: normalizedSubject,
+                    slot: assessmentSlot
+                });
+            } catch (_) {}
+
+            const lockState = workstationLockStore.getLockState({
+                nodeId: node?.node_id,
+                ip: clientIp,
+                studentReg: retakeRec.regNumber || targetRegNumber || node?.student_reg,
+                sessionId: activeRetake.retakeSessionId
+            });
+            const pausedSeconds = Math.floor((Number(lockState.effectivePausedMs) || 0) / 1000);
+            const remainingSeconds = Math.max(0, Math.floor((new Date(activeRetake.expiresAt).getTime() + pausedSeconds * 1000 - Date.now()) / 1000));
+            const calcPolicy = calculatorPolicyService.getPolicy({
+                session: academicSession,
+                term: academicTerm,
+                className: targetClass || retakeRec.className,
+                subject: normalizedSubject,
+                assessmentType: assessmentSlot
+            });
+            const delivered = Array.isArray(activeRetake.deliveredQuestions) ? activeRetake.deliveredQuestions : [];
+
+            return res.status(200).json({
+                success: true,
+                status: 'RESUMED',
+                is_resumed: true,
+                is_retake: true,
+                sitting_number: activeRetake.sittingNumber || 2,
+                subject: normalizedSubject.toLowerCase(),
+                session_id: activeRetake.retakeSessionId,
+                student_id: studentId || retakeRec.studentId || null,
+                assessment_slot: assessmentSlot,
+                slot: assessmentSlot,
+                session: academicSession,
+                term: academicTerm,
+                config_id: examConfig.config_id || null,
+                is_persisted: true,
+                assessment_mode: examConfig.assessment_mode,
+                preset_mode: examConfig.preset_mode,
+                delivery_count: delivered.length,
+                duration_minutes: durationMinutes,
+                duration: durationMinutes,
+                duration_seconds: remainingSeconds,
+                durationSeconds: remainingSeconds,
+                calculatorMode: calcPolicy.calculatorMode,
+                calculator_mode: calcPolicy.calculatorMode,
+                lockState,
+                count: delivered.length,
+                current_question_index: activeRetake.currentQuestionIndex || 0,
+                saved_answers: activeRetake.answers || {},
+                answers: activeRetake.answers || {},
+                questions: delivered
+            });
+        }
+
+        const isPendingRetakeStart = Boolean(retakeRec && retakeRec.retakeAllowed);
+
+        // Check if candidate already submitted this specific subject & slot FOR THIS SESSION & TERM (bypassed only when retakeAllowed is true)
         const targetStudentIdCheck = studentId || req.query.student_id;
-        if (targetStudentIdCheck) {
-            const submittedSession = await dbGet(
-                `SELECT session_id as id FROM student_exam_sessions WHERE student_id = ? AND LOWER(subject_name) = LOWER(?) AND status = 'SUBMITTED'
-                 UNION
-                 SELECT id FROM exam_sessions WHERE student_id = ? AND LOWER(subject) = LOWER(?) AND (assessment_slot IS NULL OR assessment_slot = ?) AND (status = 'submitted' OR is_locked = 1)`,
-                [targetStudentIdCheck, normalizedSubject.toLowerCase(), targetStudentIdCheck, normalizedSubject.toLowerCase(), assessmentSlot]
+        if (targetStudentIdCheck && !isPendingRetakeStart) {
+            const sesSubmittedCandidates = await dbAll(
+                `SELECT * FROM student_exam_sessions
+                 WHERE student_id = ? AND LOWER(subject_name) = LOWER(?)
+                   AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                   AND status = 'SUBMITTED'`,
+                [targetStudentIdCheck, normalizedSubject.toLowerCase(), assessmentSlot, assessmentSlot, assessmentSlot]
             );
+            const termMatchedSubmittedSes = await filterStudentExamSessionsByTerm(dbAll, sesSubmittedCandidates, termCtx);
+            let submittedSession = termMatchedSubmittedSes[0] || null;
+
+            if (!submittedSession) {
+                submittedSession = await dbGet(
+                    `SELECT id FROM exam_sessions
+                     WHERE student_id = ? AND LOWER(subject) = LOWER(?)
+                       AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                       AND (status = 'submitted' OR is_locked = 1)`,
+                    [targetStudentIdCheck, normalizedSubject.toLowerCase(), assessmentSlot, assessmentSlot, assessmentSlot, academicSession, academicTerm]
+                );
+            }
 
             if (submittedSession) {
                 return res.status(403).json({
                     success: false,
-                    message: `You have already submitted the examination for this specific subject (${normalizedSubject}) [${assessmentSlot}].`
+                    message: `You have already submitted the examination for this specific subject (${normalizedSubject}) [${assessmentSlot}] in ${academicTerm}.`
                 });
             }
         }
@@ -465,25 +584,35 @@ router.get('/questions/:subject', async (req, res, next) => {
             });
         }
 
-        // 1. Check if an active exam session exists for this student for THIS specific subject
+        // 1. Check if an active exam session exists for this student for THIS specific subject, slot & term (skip on fresh retake!)
         let targetStudentId = studentId || null;
         let activeSession = null;
-        if (sessionIdParam) {
-            activeSession = await dbGet(
-                `SELECT id, student_id, question_order, option_mapping, status, is_locked, duration_minutes, subject FROM exam_sessions WHERE id = ? AND status = 'active' AND is_locked = 0`,
-                [sessionIdParam]
-            );
-            if (activeSession && activeSession.subject && activeSession.subject.toLowerCase().trim() !== normalizedSubject.toLowerCase().trim()) {
-                activeSession = null;
+        if (!isPendingRetakeStart) {
+            if (sessionIdParam && !examRetakeService.isRetakeSessionId(sessionIdParam)) {
+                activeSession = await dbGet(
+                    `SELECT id, student_id, question_order, option_mapping, status, is_locked, duration_minutes, subject
+                     FROM exam_sessions
+                     WHERE id = ? AND status = 'active' AND is_locked = 0
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))`,
+                    [sessionIdParam, academicSession, academicTerm]
+                );
+                if (activeSession && activeSession.subject && activeSession.subject.toLowerCase().trim() !== normalizedSubject.toLowerCase().trim()) {
+                    activeSession = null;
+                }
             }
-        }
-        if (!activeSession && targetStudentId) {
-            activeSession = await dbGet(
-                `SELECT id, student_id, question_order, option_mapping, status, is_locked, duration_minutes, subject FROM exam_sessions 
-                 WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?)) AND (assessment_slot IS NULL OR assessment_slot = ?) AND status = 'active' AND is_locked = 0
-                 ORDER BY id DESC LIMIT 1`,
-                [targetStudentId, normalizedSubject, assessmentSlot]
-            );
+            if (!activeSession && targetStudentId) {
+                activeSession = await dbGet(
+                    `SELECT id, student_id, question_order, option_mapping, status, is_locked, duration_minutes, subject FROM exam_sessions 
+                     WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))
+                       AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                       AND status = 'active' AND is_locked = 0
+                     ORDER BY id DESC LIMIT 1`,
+                    [targetStudentId, normalizedSubject, assessmentSlot, assessmentSlot, assessmentSlot, academicSession, academicTerm]
+                );
+            }
         }
 
         if (!targetStudentId && activeSession) {
@@ -548,14 +677,32 @@ router.get('/questions/:subject', async (req, res, next) => {
                         .filter(Boolean);
 
                     if (orderedQuestions.length > 0) {
-                        // Hydrate candidate's live autosaved answers from SQLite answers table
+                        // Hydrate candidate's live autosaved answers scoped strictly to this term's question IDs & student_exam_sessions
+                        const qPlaceholders = questionIds.map(() => '?').join(',');
                         const savedAnswerRows = await dbAll(
-                            `SELECT question_id, selected_option FROM answers WHERE student_id = ?`,
-                            [activeSession.student_id]
+                            `SELECT question_id, selected_option FROM answers WHERE student_id = ? AND question_id IN (${qPlaceholders})`,
+                            [activeSession.student_id, ...questionIds]
                         );
                         const savedAnswersMap = {};
                         for (const r of (savedAnswerRows || [])) {
                             savedAnswersMap[r.question_id] = r.selected_option;
+                        }
+                        const sesProgressCandidates = await dbAll(
+                            `SELECT * FROM student_exam_sessions
+                             WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?))
+                               AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                               AND status = 'IN_PROGRESS'
+                             ORDER BY session_id DESC`,
+                            [activeSession.student_id, normalizedSubject, assessmentSlot, assessmentSlot, assessmentSlot]
+                        );
+                        const termMatchedProgress = await filterStudentExamSessionsByTerm(dbAll, sesProgressCandidates, termCtx);
+                        if (termMatchedProgress[0]?.selected_answers_json) {
+                            try {
+                                const parsedSesAns = JSON.parse(termMatchedProgress[0].selected_answers_json || '{}');
+                                if (parsedSesAns && typeof parsedSesAns === 'object') {
+                                    Object.assign(savedAnswersMap, parsedSesAns);
+                                }
+                            } catch (_) {}
                         }
 
                         const calcPolicy = calculatorPolicyService.getPolicy({
@@ -684,38 +831,7 @@ router.get('/questions/:subject', async (req, res, next) => {
         });
 
         const shuffledIds = sampledQuestions.map(q => q.id);
-
-        // 6. Securely persist sampled question order & option mapping to active student session
-        if (activeSession) {
-            await dbRun(
-                `UPDATE exam_sessions SET question_order = ?, option_mapping = ?, duration_minutes = ?, subject = ?, assessment_slot = ?, session = ?, term = ? WHERE id = ?`,
-                [JSON.stringify(shuffledIds), JSON.stringify(optionMappingObj), durationMinutes, normalizedSubject, assessmentSlot, academicSession, academicTerm, activeSession.id]
-            );
-        } else if (targetStudentId) {
-            const insertResult = await dbRun(
-                `INSERT INTO exam_sessions (student_id, workstation_ip, login_time, status, is_locked, subject, assessment_slot, duration_minutes, question_order, option_mapping, session, term)
-                 VALUES (?, ?, CURRENT_TIMESTAMP, 'active', 0, ?, ?, ?, ?, ?, ?, ?)`,
-                [targetStudentId, req.ip || '127.0.0.1', normalizedSubject, assessmentSlot, durationMinutes, JSON.stringify(shuffledIds), JSON.stringify(optionMappingObj), academicSession, academicTerm]
-            );
-            activeSession = { id: insertResult.lastID, student_id: targetStudentId };
-        }
-
-        if (targetStudentId) {
-            const existingSES = await dbGet(
-                `SELECT session_id FROM student_exam_sessions WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?)) AND (assessment_slot IS NULL OR assessment_slot = ?) AND status = 'IN_PROGRESS'`,
-                [targetStudentId, normalizedSubject, assessmentSlot]
-            );
-            if (!existingSES) {
-                const now = new Date();
-                const expiresAt = new Date(now.getTime() + durationMinutes * 60 * 1000);
-                await dbRun(
-                    `INSERT INTO student_exam_sessions (student_id, subject_name, class_name, assessment_slot, status, started_at, expires_at, duration_minutes, delivered_questions_json, selected_answers_json, workstation_ip)
-                     VALUES (?, ?, ?, ?, 'IN_PROGRESS', ?, ?, ?, ?, '{}', ?)`,
-                    [targetStudentId, normalizedSubject, targetClass || '', assessmentSlot, now.toISOString(), expiresAt.toISOString(), durationMinutes, JSON.stringify(sanitizeQuestionsForClient(sampledQuestions)), req.ip || '127.0.0.1']
-                );
-            }
-        }
-
+        const sanitizedQuestions = sanitizeQuestionsForClient(sampledQuestions);
         const calcPolicy = calculatorPolicyService.getPolicy({
             session: academicSession,
             term: academicTerm,
@@ -723,6 +839,111 @@ router.get('/questions/:subject', async (req, res, next) => {
             subject: normalizedSubject,
             assessmentType: assessmentSlot
         });
+
+        // 6. Zero-DB Retake Path vs Standard SQLite Path
+        if (isPendingRetakeStart && retakeRec) {
+            const marksMap = {};
+            sampledQuestions.forEach(q => { marksMap[String(q.id)] = q.marks || 1; });
+
+            const clientIp = workstationManager.extractClientIp(req);
+            const updatedRetake = examRetakeService.startRetakeSession({
+                session: academicSession,
+                term: academicTerm,
+                subject: normalizedSubject,
+                assessmentSlot,
+                regNumber: retakeRec.regNumber || targetRegNumber,
+                studentId: targetStudentId || retakeRec.studentId || null,
+                durationMinutes,
+                deliveredQuestions: sanitizedQuestions,
+                optionMapping: optionMappingObj,
+                marksMap,
+                workstationIp: clientIp
+            });
+
+            const activeRetake = updatedRetake?.activeRetakeSession;
+            const retakeSessionId = activeRetake?.retakeSessionId || `RETAKE-${Date.now()}`;
+            try {
+                workstationManager.recordHeartbeat(req, {
+                    student_id: targetStudentId || retakeRec.studentId,
+                    student_reg: retakeRec.regNumber || targetRegNumber,
+                    session_id: retakeSessionId,
+                    subject: normalizedSubject,
+                    slot: assessmentSlot
+                });
+            } catch (_) {}
+
+            const node = workstationManager.resolveNode(req);
+            const lockState = workstationLockStore.getLockState({
+                nodeId: node?.node_id,
+                ip: node?.ip || clientIp,
+                studentReg: retakeRec.regNumber || targetRegNumber || node?.student_reg,
+                sessionId: retakeSessionId
+            });
+
+            return res.status(200).json({
+                success: true,
+                is_resumed: false,
+                is_retake: true,
+                sitting_number: activeRetake?.sittingNumber || 2,
+                subject: normalizedSubject.toLowerCase(),
+                session_id: retakeSessionId,
+                assessment_slot: assessmentSlot,
+                slot: assessmentSlot,
+                session: academicSession,
+                term: academicTerm,
+                config_id: examConfig.config_id || null,
+                is_persisted: true,
+                assessment_mode: examConfig.assessment_mode,
+                delivery_count: targetN,
+                duration_minutes: durationMinutes,
+                duration: durationMinutes,
+                duration_seconds: durationMinutes * 60,
+                durationSeconds: durationMinutes * 60,
+                calculatorMode: calcPolicy.calculatorMode,
+                calculator_mode: calcPolicy.calculatorMode,
+                lockState,
+                count: sanitizedQuestions.length,
+                saved_answers: {},
+                answers: {},
+                questions: sanitizedQuestions
+            });
+        }
+
+        // Standard Sitting 1: Securely persist sampled question order & option mapping to SQLite
+        if (activeSession) {
+            await dbRun(
+                `UPDATE exam_sessions SET question_order = ?, option_mapping = ?, duration_minutes = ?, subject = ?, assessment_slot = ?, session = ?, term = ?, term_id = COALESCE(term_id, ?) WHERE id = ?`,
+                [JSON.stringify(shuffledIds), JSON.stringify(optionMappingObj), durationMinutes, normalizedSubject, assessmentSlot, academicSession, academicTerm, academicTermId, activeSession.id]
+            );
+        } else if (targetStudentId) {
+            const insertResult = await dbRun(
+                `INSERT INTO exam_sessions (student_id, workstation_ip, login_time, status, is_locked, subject, assessment_slot, duration_minutes, question_order, option_mapping, session, term, term_id)
+                 VALUES (?, ?, CURRENT_TIMESTAMP, 'active', 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [targetStudentId, req.ip || '127.0.0.1', normalizedSubject, assessmentSlot, durationMinutes, JSON.stringify(shuffledIds), JSON.stringify(optionMappingObj), academicSession, academicTerm, academicTermId]
+            );
+            activeSession = { id: insertResult.lastID, student_id: targetStudentId };
+        }
+
+        if (targetStudentId) {
+            const existingSESList = await dbAll(
+                `SELECT * FROM student_exam_sessions
+                 WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?))
+                   AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                   AND status = 'IN_PROGRESS'`,
+                [targetStudentId, normalizedSubject, assessmentSlot, assessmentSlot, assessmentSlot]
+            );
+            const termMatchedExistingSES = await filterStudentExamSessionsByTerm(dbAll, existingSESList, termCtx);
+            if (termMatchedExistingSES.length === 0) {
+                const now = new Date();
+                const expiresAt = new Date(now.getTime() + durationMinutes * 60 * 1000);
+                await dbRun(
+                    `INSERT INTO student_exam_sessions (student_id, exam_id, subject_name, class_name, assessment_slot, status, started_at, expires_at, duration_minutes, delivered_questions_json, selected_answers_json, workstation_ip)
+                     VALUES (?, ?, ?, ?, ?, 'IN_PROGRESS', ?, ?, ?, ?, '{}', ?)`,
+                    [targetStudentId, academicTermId, normalizedSubject, targetClass || '', assessmentSlot, now.toISOString(), expiresAt.toISOString(), durationMinutes, JSON.stringify(sanitizedQuestions), req.ip || '127.0.0.1']
+                );
+            }
+        }
+
         const node = workstationManager.resolveNode(req);
         const lockState = workstationLockStore.getLockState({
             nodeId: node?.node_id,
@@ -750,8 +971,8 @@ router.get('/questions/:subject', async (req, res, next) => {
             calculatorMode: calcPolicy.calculatorMode,
             calculator_mode: calcPolicy.calculatorMode,
             lockState,
-            count: sampledQuestions.length,
-            questions: sanitizeQuestionsForClient(sampledQuestions)
+            count: sanitizedQuestions.length,
+            questions: sanitizedQuestions
         });
 
     } catch (error) {
@@ -771,8 +992,35 @@ router.post('/autosave', async (req, res, next) => {
         let studentId = body.studentId || body.student_id || null;
         let subject = (body.subject || body.subject_name || '').trim();
         const singleQId = body.question_id || body.questionId || null;
-        const singleOption = body.selected_option || body.selectedOption || null;
+        const singleOption = body.selected_option !== undefined ? body.selected_option : body.selectedOption;
         const answersPayload = body.answers || body.answers_json || body.user_answers || null;
+        const incomingSessionId = body.sessionId || body.session_id || null;
+        const incomingSlot = body.assessment_slot || body.assessmentSlot || body.slot || null;
+
+        // Zero-DB Retake Autosave Routing: never overwrite Sitting 1 rows in SQLite `answers`
+        const activeRetakeById = incomingSessionId ? examRetakeService.getRecordByRetakeSessionId(incomingSessionId) : null;
+        const activeRetakeFallback = (!activeRetakeById && !examRetakeService.isRetakeSessionId(incomingSessionId) && (studentId || regNumber))
+            ? examRetakeService.getActiveRetakeSessionForStudent({ studentId, regNumber })
+            : null;
+        const matchingFallback = activeRetakeFallback && (
+            !subject || activeRetakeFallback.subject.toLowerCase() === normalizeSubjectName(subject).toLowerCase()
+        ) && (!incomingSlot || activeRetakeFallback.assessmentSlot === examRetakeService.normalizeSlot(incomingSlot))
+            ? activeRetakeFallback
+            : null;
+
+        if (activeRetakeById || examRetakeService.isRetakeSessionId(incomingSessionId) || matchingFallback) {
+            examRetakeService.saveRetakeProgress({
+                sessionId: activeRetakeById?.activeRetakeSession?.retakeSessionId || incomingSessionId,
+                regNumber,
+                studentId,
+                subject,
+                assessmentSlot: incomingSlot,
+                questionId: singleQId,
+                selectedOption: singleOption,
+                answers: answersPayload
+            });
+            return res.status(200).json({ success: true, retake: true, message: 'Retake autosave synchronized.' });
+        }
 
         // Resolve student ID strictly
         let effectiveStudentId = studentId ? parseInt(studentId, 10) : null;
@@ -832,39 +1080,89 @@ router.post('/autosave', async (req, res, next) => {
             }
         }
 
+        const autosaveTermCtx = await resolveTermContext(dbGet, {
+            session: body.session || body.academic_session,
+            term: body.term || body.academic_term,
+            termId: body.term_id || body.termId
+        });
+
         // 3. Execute atomic upsert in a single statement (<5ms total, 1 query recorded by profiler)
         if (itemsToUpsert.length === 1) {
             const item = itemsToUpsert[0];
             await dbRun(
-                `INSERT INTO answers (student_id, question_id, selected_option, updated_at)
-                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                `INSERT INTO answers (student_id, question_id, selected_option, session_id, updated_at)
+                 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
                  ON CONFLICT(student_id, question_id) DO UPDATE SET
                     selected_option = excluded.selected_option,
+                    session_id = COALESCE(excluded.session_id, answers.session_id),
                     updated_at = CURRENT_TIMESTAMP`,
-                [effectiveStudentId, item.question_id, item.selected_option]
+                [effectiveStudentId, item.question_id, item.selected_option, incomingSessionId]
             );
         } else if (itemsToUpsert.length > 1) {
-            const placeholders = itemsToUpsert.map(() => '(?, ?, ?, CURRENT_TIMESTAMP)').join(',');
+            const placeholders = itemsToUpsert.map(() => '(?, ?, ?, ?, CURRENT_TIMESTAMP)').join(',');
             const sql = `
-                INSERT INTO answers (student_id, question_id, selected_option, updated_at)
+                INSERT INTO answers (student_id, question_id, selected_option, session_id, updated_at)
                 VALUES ${placeholders}
                 ON CONFLICT(student_id, question_id) DO UPDATE SET
                     selected_option = excluded.selected_option,
+                    session_id = COALESCE(excluded.session_id, answers.session_id),
                     updated_at = excluded.updated_at
             `;
             const params = [];
             for (const item of itemsToUpsert) {
-                params.push(effectiveStudentId, item.question_id, item.selected_option);
+                params.push(effectiveStudentId, item.question_id, item.selected_option, incomingSessionId);
             }
             await dbRun(sql, params);
         }
 
-        // Asynchronously update session heartbeat without blocking client response
+        // Also mirror progress into term-isolated student_exam_sessions.selected_answers_json
+        if (itemsToUpsert.length > 0) {
+            let targetSesRow = null;
+            if (incomingSessionId && !examRetakeService.isRetakeSessionId(incomingSessionId)) {
+                const byIdRow = await dbGet(
+                    `SELECT * FROM student_exam_sessions WHERE session_id = ? AND student_id = ? AND status = 'IN_PROGRESS'`,
+                    [incomingSessionId, effectiveStudentId]
+                );
+                if (byIdRow) {
+                    const matched = await filterStudentExamSessionsByTerm(dbAll, [byIdRow], autosaveTermCtx);
+                    if (matched.length > 0) targetSesRow = matched[0];
+                }
+            }
+            if (!targetSesRow && subject) {
+                const normSaveSlot = incomingSlot ? examRetakeService.normalizeSlot(incomingSlot) : null;
+                const candRows = await dbAll(
+                    `SELECT * FROM student_exam_sessions
+                     WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?))
+                       ${normSaveSlot ? "AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))" : ''}
+                       AND status = 'IN_PROGRESS'
+                     ORDER BY session_id DESC`,
+                    normSaveSlot ? [effectiveStudentId, subject, normSaveSlot, normSaveSlot, normSaveSlot] : [effectiveStudentId, subject]
+                );
+                const matched = await filterStudentExamSessionsByTerm(dbAll, candRows, autosaveTermCtx);
+                targetSesRow = matched[0] || null;
+            }
+            if (targetSesRow) {
+                let mergedMap = {};
+                try { mergedMap = JSON.parse(targetSesRow.selected_answers_json || '{}'); } catch (_) {}
+                for (const item of itemsToUpsert) {
+                    mergedMap[String(item.question_id)] = item.selected_option;
+                }
+                await dbRun(
+                    `UPDATE student_exam_sessions SET selected_answers_json = ?, exam_id = COALESCE(exam_id, ?) WHERE session_id = ?`,
+                    [JSON.stringify(mergedMap), autosaveTermCtx.termId, targetSesRow.session_id]
+                );
+            }
+        }
+
+        // Asynchronously update session heartbeat scoped strictly to active term/session without blocking client response
         if (subject) {
             db.run(
                 `UPDATE exam_sessions SET last_heartbeat = CURRENT_TIMESTAMP 
-                 WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?)) AND status = 'active'`,
-                [effectiveStudentId, subject],
+                 WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                   AND status = 'active'`,
+                [effectiveStudentId, subject, autosaveTermCtx.session, autosaveTermCtx.term],
                 () => {}
             );
         }
@@ -882,26 +1180,86 @@ router.post('/autosave', async (req, res, next) => {
 // --------------------------------------------------------------------------
 const handleNodeHeartbeat = async (req, res, next) => {
     try {
-        const node = workstationManager.recordHeartbeat(req, req.body);
-        const { student_id, session_id } = req.body;
-        if (student_id && session_id) {
+        const body = req.body || {};
+        const node = workstationManager.recordHeartbeat(req, body);
+        const { student_id, session_id } = body;
+        if (student_id && session_id && !examRetakeService.isRetakeSessionId(session_id)) {
             await dbRun(
                 `UPDATE exam_sessions SET last_heartbeat = CURRENT_TIMESTAMP WHERE id = ? AND student_id = ?`,
                 [session_id, student_id]
             );
         }
+        const effectiveSessionId = session_id || node?.session_id || null;
+        const effectiveReg = body.student_reg || body.regNumber || body.registration_no || node?.student_reg || '';
         const lockState = workstationLockStore.getLockState({
             nodeId: node?.node_id,
             ip: node?.ip || workstationManager.extractClientIp(req),
-            studentReg: req.body?.student_reg || req.body?.regNumber || node?.student_reg,
-            sessionId: session_id || node?.session_id
+            studentReg: effectiveReg,
+            sessionId: effectiveSessionId
         });
+
+        let calcSession = body.session ? String(body.session).trim() : null;
+        let calcTerm = body.term ? String(body.term).trim() : null;
+        let calcClass = body.class || body.className || body.class_tier || body.classId || node?.class_tier || null;
+        let calcSubject = body.subject || body.subjectName || body.subject_name || node?.subject || null;
+        let calcSlot = body.assessment_slot || body.assessmentSlot || body.slot || node?.slot || null;
+
+        if (effectiveSessionId && examRetakeService.isRetakeSessionId(effectiveSessionId)) {
+            const retakeRec = examRetakeService.getRecordByRetakeSessionId(effectiveSessionId);
+            if (retakeRec) {
+                calcSession = calcSession || retakeRec.session;
+                calcTerm = calcTerm || retakeRec.term;
+                calcClass = calcClass || retakeRec.className;
+                calcSubject = calcSubject || retakeRec.subject;
+                calcSlot = calcSlot || retakeRec.assessmentSlot;
+            }
+        }
+
+        if ((!calcClass || !calcSubject || !calcSlot) && (student_id || effectiveReg)) {
+            const stuRow = student_id
+                ? await dbGet(`SELECT id, class, assigned_subject FROM students WHERE id = ?`, [student_id])
+                : await dbGet(`SELECT id, class, assigned_subject FROM students WHERE UPPER(TRIM(COALESCE(registration_no, reg_number))) = UPPER(TRIM(?)) OR UPPER(TRIM(reg_number)) = UPPER(TRIM(?))`, [String(effectiveReg).trim(), String(effectiveReg).trim()]);
+            if (stuRow) {
+                if (!calcClass && stuRow.class) calcClass = stuRow.class;
+                if (!calcSubject || !calcSlot) {
+                    const activeSesSlot = await dbGet(
+                        `SELECT subject_name, class_name, assessment_slot FROM student_exam_sessions WHERE student_id = ? AND status = 'IN_PROGRESS' ORDER BY session_id DESC LIMIT 1`,
+                        [stuRow.id]
+                    );
+                    if (activeSesSlot) {
+                        if (!calcClass && activeSesSlot.class_name) calcClass = activeSesSlot.class_name;
+                        if (!calcSubject && activeSesSlot.subject_name) calcSubject = activeSesSlot.subject_name;
+                        if (!calcSlot && activeSesSlot.assessment_slot) calcSlot = activeSesSlot.assessment_slot;
+                    }
+                }
+                if (!calcSubject && stuRow.assigned_subject) {
+                    calcSubject = String(stuRow.assigned_subject).split(/[,;]/)[0]?.trim() || '';
+                }
+            }
+        }
+
+        if (!calcSession || !calcTerm) {
+            const activeTermRow = await dbGet(`SELECT session, name FROM academic_terms WHERE is_current = 1 ORDER BY id DESC LIMIT 1`);
+            calcSession = calcSession || activeTermRow?.session || '2026/2027';
+            calcTerm = calcTerm || activeTermRow?.name || '1st Term';
+        }
+
+        const liveCalcPolicy = calculatorPolicyService.getPolicy({
+            session: calcSession,
+            term: calcTerm,
+            className: calcClass || 'ALL',
+            subject: calcSubject || '',
+            assessmentType: calcSlot || 'midterm_ca'
+        });
+
         return res.status(200).json({
             success: true,
             node_id: node?.node_id,
             seat_number: node?.seat_number,
             status: node?.status,
             lockState,
+            calculatorMode: liveCalcPolicy.calculatorMode,
+            calculator_mode: liveCalcPolicy.calculatorMode,
             timestamp: new Date().toISOString()
         });
     } catch (error) {
@@ -1015,6 +1373,16 @@ const handleExamSubmit = async (req, res) => {
     subject = 'Mathematics';
   }
 
+  // Resolve authoritative term/session context once for all grading, retake, and SQLite sync steps
+  const submitTermCtx = await resolveTermContext(dbGet, {
+    session: body.session || body.academic_session,
+    term: body.term || body.academic_term,
+    termId: body.term_id || body.termId
+  });
+  const submitSessionAcad = submitTermCtx.session;
+  const submitTermName = submitTermCtx.term;
+  const submitTermId = submitTermCtx.termId;
+
   // =========================================================================
   // SERVER-SIDE AUTO-GRADING ENGINE
   // Computes score from option_mapping (shuffle-safe) or direct DB comparison.
@@ -1046,28 +1414,76 @@ const handleExamSubmit = async (req, res) => {
       }
       if (!studentId && resolvedStudentId) studentId = resolvedStudentId;
 
-      // Try to retrieve the persisted option_mapping from exam_sessions (shuffle-safe grading)
+      // Try to retrieve the persisted option_mapping from retake sidecar store or term-scoped exam_sessions (shuffle-safe grading)
       let optionMap = null;
       let sessionRow = null;
+      let retakeRec = null;
 
-      if (submittedSessionId) {
+      if (submittedSessionId && examRetakeService.isRetakeSessionId(submittedSessionId)) {
+        retakeRec = examRetakeService.getRecordByRetakeSessionId(submittedSessionId);
+      }
+      if (!retakeRec && (regNo || resolvedStudentId) && subject) {
+        if (regNo) {
+          const candidateRec = examRetakeService.getRecord({
+            session: submitSessionAcad,
+            term: submitTermName,
+            subject,
+            assessmentSlot: targetSlot || 'welcome_test',
+            regNumber: regNo
+          });
+          if (candidateRec && (candidateRec.activeRetakeSession || candidateRec.retakeAllowed)) {
+            retakeRec = candidateRec;
+          }
+        }
+        if (!retakeRec && !submittedSessionId) {
+          const activeStudentRetake = examRetakeService.getActiveRetakeSessionForStudent({
+            studentId: resolvedStudentId || studentId,
+            regNumber: regNo
+          });
+          if (
+            activeStudentRetake &&
+            activeStudentRetake.subject.toLowerCase() === normalizeSubjectName(subject).toLowerCase() &&
+            String(activeStudentRetake.session || '').trim().toLowerCase() === submitSessionAcad.toLowerCase() &&
+            String(activeStudentRetake.term || '').trim().toLowerCase() === submitTermName.toLowerCase()
+          ) {
+            retakeRec = activeStudentRetake;
+          }
+        }
+      }
+
+      if (retakeRec && retakeRec.activeRetakeSession && retakeRec.activeRetakeSession.optionMapping) {
+        optionMap = retakeRec.activeRetakeSession.optionMapping;
+      }
+
+      if (!optionMap && submittedSessionId && !examRetakeService.isRetakeSessionId(submittedSessionId)) {
         sessionRow = await dbGet(
-          `SELECT option_mapping, assessment_slot FROM exam_sessions WHERE id = ?`,
-          [submittedSessionId]
+          `SELECT option_mapping, assessment_slot FROM exam_sessions
+           WHERE id = ?
+             AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+             AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))`,
+          [submittedSessionId, submitSessionAcad, submitTermName]
         );
       }
-      if (!sessionRow && resolvedStudentId && subject) {
+      if (!optionMap && !sessionRow && !retakeRec && resolvedStudentId && subject) {
+        const normTargetSlot = targetSlot ? normalizeSlotAlias(targetSlot) : null;
         sessionRow = await dbGet(
-          `SELECT option_mapping, assessment_slot FROM exam_sessions WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1`,
-          [resolvedStudentId, subject]
+          `SELECT option_mapping, assessment_slot FROM exam_sessions
+           WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))
+             AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+             AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+             ${normTargetSlot ? "AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))" : ''}
+           ORDER BY id DESC LIMIT 1`,
+          normTargetSlot
+            ? [resolvedStudentId, subject, submitSessionAcad, submitTermName, normTargetSlot, normTargetSlot, normTargetSlot]
+            : [resolvedStudentId, subject, submitSessionAcad, submitTermName]
         );
       }
 
-      if (sessionRow && sessionRow.option_mapping) {
+      if (!optionMap && sessionRow && sessionRow.option_mapping) {
         try { optionMap = JSON.parse(sessionRow.option_mapping); } catch (_) {}
       }
 
-      // Issue C3: Enforce strict active slot resolution
+      // Issue C3: Enforce strict active slot resolution scoped to current term
       if (!targetSlot) {
         if (sessionRow && sessionRow.assessment_slot) {
           targetSlot = sessionRow.assessment_slot;
@@ -1076,7 +1492,14 @@ const handleExamSubmit = async (req, res) => {
           if (cfg && cfg.assessment_slot) targetSlot = cfg.assessment_slot;
         }
         if (!targetSlot && subject) {
-          const qSlot = await dbGet(`SELECT assessment_slot FROM questions WHERE LOWER(TRIM(subject)) = LOWER(TRIM(?)) AND assessment_slot IS NOT NULL LIMIT 1`, [subject]);
+          const qSlot = await dbGet(
+            `SELECT assessment_slot FROM questions
+             WHERE LOWER(TRIM(subject)) = LOWER(TRIM(?))
+               AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+               AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+               AND assessment_slot IS NOT NULL LIMIT 1`,
+            [subject, submitSessionAcad, submitTermName]
+          );
           if (qSlot && qSlot.assessment_slot) targetSlot = qSlot.assessment_slot;
         }
         if (!targetSlot) {
@@ -1148,6 +1571,102 @@ const handleExamSubmit = async (req, res) => {
   const score = serverScore;
   console.log(`>>> [EXAM SUBMIT] Server-computed score: ${score}`);
 
+  // =========================================================================
+  // ZERO-DB RETAKE SUBMISSION PATH (Never overwrites Sitting 1 in SQLite)
+  // =========================================================================
+  try {
+    let submitRetakeRec = (submittedSessionId && examRetakeService.isRetakeSessionId(submittedSessionId))
+      ? examRetakeService.getRecordByRetakeSessionId(submittedSessionId)
+      : null;
+
+    if (!submitRetakeRec) {
+      let lookupReg = regNo;
+      if (!lookupReg && studentId) {
+        const sRow = await dbGet(`SELECT COALESCE(registration_no, reg_number) AS reg_number FROM students WHERE id = ?`, [studentId]);
+        if (sRow?.reg_number) lookupReg = String(sRow.reg_number).trim().toUpperCase();
+      }
+      const lookupSession = submitSessionAcad;
+      const lookupTerm = submitTermName;
+      const resolvedSlot = examRetakeService.normalizeSlot(targetSlot || 'welcome_test');
+
+      if (lookupReg) {
+        const recByKey = examRetakeService.getRecord({
+          session: lookupSession,
+          term: lookupTerm,
+          subject,
+          assessmentSlot: resolvedSlot,
+          regNumber: lookupReg
+        });
+        if (recByKey && (recByKey.activeRetakeSession || recByKey.retakeAllowed)) {
+          submitRetakeRec = recByKey;
+        }
+      }
+    }
+
+    if (submitRetakeRec || (submittedSessionId && examRetakeService.isRetakeSessionId(submittedSessionId))) {
+      let parsedAnswers = {};
+      try {
+        parsedAnswers = typeof body.answers === 'object' && body.answers !== null
+          ? body.answers
+          : JSON.parse(answersStr || '{}');
+      } catch (_) { parsedAnswers = {}; }
+
+      const activeRetake = submitRetakeRec?.activeRetakeSession;
+      const deliveredCount = activeRetake?.deliveredQuestions?.length || 0;
+      let obtainableMarks = 0;
+      if (activeRetake?.marksMap && activeRetake?.deliveredQuestions) {
+        for (const q of activeRetake.deliveredQuestions) {
+          const m = Number(activeRetake.marksMap[String(q.id)] ?? 1);
+          obtainableMarks += (!isNaN(m) && m > 0) ? m : 1;
+        }
+      }
+      if (obtainableMarks <= 0) obtainableMarks = deliveredCount || undefined;
+
+      const completed = examRetakeService.completeRetakeSitting({
+        sessionId: submittedSessionId,
+        session: submitRetakeRec?.session || submitSessionAcad,
+        term: submitRetakeRec?.term || submitTermName,
+        subject,
+        assessmentSlot: submitRetakeRec?.assessmentSlot || targetSlot || 'welcome_test',
+        regNumber: submitRetakeRec?.regNumber || regNo,
+        studentId,
+        answers: parsedAnswers,
+        score,
+        totalQuestions: deliveredCount || undefined,
+        obtainableMarks
+      });
+
+      if (completed) {
+        console.log(`>>> [RETAKE SUBMIT SUCCESS] Recorded Sitting #${completed.sittingNumber} for ${regNo} - ${subject} | Score: ${completed.score}/${completed.obtainableMarks}`);
+        return res.status(200).json({
+          success: true,
+          is_retake: true,
+          sitting_number: completed.sittingNumber,
+          score: completed.score,
+          official_score: completed.official?.officialScore ?? completed.score,
+          message: `Sitting #${completed.sittingNumber} examination submitted and recorded successfully.`
+        });
+      }
+    }
+  } catch (retakeSubmitErr) {
+    console.error('❌ [Retake Submit Error]:', retakeSubmitErr);
+    return res.status(500).json({ success: false, error: retakeSubmitErr.message });
+  }
+
+  // Resolve term-specific configId if caller omitted configId so student_sessions rows isolate cleanly per term
+  let effectiveConfigId = configId || null;
+  if (!effectiveConfigId && subject) {
+    try {
+      let submitClass = body.class || body.className || null;
+      if (!submitClass && studentId) {
+        const sClassRow = await dbGet(`SELECT class FROM students WHERE id = ?`, [studentId]);
+        submitClass = sClassRow?.class || null;
+      }
+      const resolvedSubmitCfg = await resolveExamConfig(submitClass, subject, submitSessionAcad, submitTermName, targetSlot || 'welcome_test');
+      if (resolvedSubmitCfg?.config_id) effectiveConfigId = resolvedSubmitCfg.config_id;
+    } catch (_) {}
+  }
+
   // Attempt standard upsert into student_sessions
   const sql = `
     INSERT INTO student_sessions (student_id, reg_number, config_id, subject, answers_json, score, status, submitted_at)
@@ -1161,60 +1680,69 @@ const handleExamSubmit = async (req, res) => {
 
   const syncOtherSessions = async (resolvedStudentId, targetRegNo, targetSub, targetScore, answersData, slotVal, sessId) => {
     try {
-      if (sessId) {
-        if (slotVal) {
-          await dbRun(`UPDATE exam_sessions SET status = 'submitted', is_locked = 1, score = ?, assessment_slot = ?, last_heartbeat = CURRENT_TIMESTAMP WHERE id = ?`, [targetScore, slotVal, sessId]);
-          await dbRun(`UPDATE student_exam_sessions SET status = 'SUBMITTED', score = ?, assessment_slot = ?, selected_answers_json = ? WHERE session_id = ?`, [targetScore, slotVal, answersData, sessId]);
-        } else {
-          await dbRun(`UPDATE exam_sessions SET status = 'submitted', is_locked = 1, score = ?, last_heartbeat = CURRENT_TIMESTAMP WHERE id = ?`, [targetScore, sessId]);
-          await dbRun(`UPDATE student_exam_sessions SET status = 'SUBMITTED', score = ?, selected_answers_json = ? WHERE session_id = ?`, [targetScore, answersData, sessId]);
-        }
-      }
+      const normalizedSlotVal = slotVal ? normalizeSlotAlias(slotVal) : null;
+      const slotWhereEs = normalizedSlotVal
+        ? ` AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))`
+        : '';
+      const slotParams = normalizedSlotVal ? [normalizedSlotVal, normalizedSlotVal, normalizedSlotVal] : [];
 
-      if (resolvedStudentId) {
-        if (slotVal) {
+      if (sessId && !examRetakeService.isRetakeSessionId(sessId)) {
+        // Verify row belongs to submitTermCtx before updating by direct ID
+        const directEs = await dbGet(
+          `SELECT id FROM exam_sessions WHERE id = ? AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?)) AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))`,
+          [sessId, submitSessionAcad, submitTermName]
+        );
+        if (directEs) {
           await dbRun(
-            `UPDATE exam_sessions SET status = 'submitted', is_locked = 1, score = ?, assessment_slot = ?, last_heartbeat = CURRENT_TIMESTAMP WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))`,
-            [targetScore, slotVal, resolvedStudentId, targetSub]
-          );
-          await dbRun(
-            `UPDATE student_exam_sessions SET status = 'SUBMITTED', score = ?, assessment_slot = ?, selected_answers_json = ? WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?))`,
-            [targetScore, slotVal, answersData, resolvedStudentId, targetSub]
-          );
-        } else {
-          await dbRun(
-            `UPDATE exam_sessions SET status = 'submitted', is_locked = 1, score = ?, last_heartbeat = CURRENT_TIMESTAMP WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))`,
-            [targetScore, resolvedStudentId, targetSub]
-          );
-          await dbRun(
-            `UPDATE student_exam_sessions SET status = 'SUBMITTED', score = ?, selected_answers_json = ? WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?))`,
-            [targetScore, answersData, resolvedStudentId, targetSub]
+            `UPDATE exam_sessions SET status = 'submitted', is_locked = 1, score = ?, ${slotVal ? 'assessment_slot = ?, ' : ''}session = COALESCE(NULLIF(TRIM(session), ''), ?), term = COALESCE(NULLIF(TRIM(term), ''), ?), term_id = COALESCE(term_id, ?), last_heartbeat = CURRENT_TIMESTAMP WHERE id = ?`,
+            slotVal
+              ? [targetScore, slotVal, submitSessionAcad, submitTermName, submitTermId, sessId]
+              : [targetScore, submitSessionAcad, submitTermName, submitTermId, sessId]
           );
         }
-      }
-
-      if (targetRegNo) {
-        const row = await dbGet(`SELECT id FROM students WHERE UPPER(TRIM(reg_number)) = ? OR UPPER(TRIM(registration_no)) = ?`, [targetRegNo, targetRegNo]);
-        if (row && row.id) {
-          if (slotVal) {
+        const directSes = await dbGet(`SELECT * FROM student_exam_sessions WHERE session_id = ?`, [sessId]);
+        if (directSes) {
+          const matchedDirectSes = await filterStudentExamSessionsByTerm(dbAll, [directSes], submitTermCtx);
+          if (matchedDirectSes.length > 0) {
             await dbRun(
-              `UPDATE exam_sessions SET status = 'submitted', is_locked = 1, score = ?, assessment_slot = ?, last_heartbeat = CURRENT_TIMESTAMP WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))`,
-              [targetScore, slotVal, row.id, targetSub]
-            );
-            await dbRun(
-              `UPDATE student_exam_sessions SET status = 'SUBMITTED', score = ?, assessment_slot = ?, selected_answers_json = ? WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?))`,
-              [targetScore, slotVal, answersData, row.id, targetSub]
-            );
-          } else {
-            await dbRun(
-              `UPDATE exam_sessions SET status = 'submitted', is_locked = 1, score = ?, last_heartbeat = CURRENT_TIMESTAMP WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))`,
-              [targetScore, row.id, targetSub]
-            );
-            await dbRun(
-              `UPDATE student_exam_sessions SET status = 'SUBMITTED', score = ?, selected_answers_json = ? WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?))`,
-              [targetScore, answersData, row.id, targetSub]
+              `UPDATE student_exam_sessions SET status = 'SUBMITTED', score = ?, ${slotVal ? 'assessment_slot = ?, ' : ''}exam_id = COALESCE(exam_id, ?), selected_answers_json = ? WHERE session_id = ?`,
+              slotVal ? [targetScore, slotVal, submitTermId, answersData, sessId] : [targetScore, submitTermId, answersData, sessId]
             );
           }
+        }
+      }
+
+      const syncStudentIds = [];
+      if (resolvedStudentId) syncStudentIds.push(resolvedStudentId);
+      if (targetRegNo) {
+        const row = await dbGet(`SELECT id FROM students WHERE UPPER(TRIM(reg_number)) = ? OR UPPER(TRIM(registration_no)) = ?`, [targetRegNo, targetRegNo]);
+        if (row && row.id && !syncStudentIds.includes(row.id)) syncStudentIds.push(row.id);
+      }
+
+      for (const sid of syncStudentIds) {
+        await dbRun(
+          `UPDATE exam_sessions SET status = 'submitted', is_locked = 1, score = ?, ${slotVal ? 'assessment_slot = ?, ' : ''}term_id = COALESCE(term_id, ?), last_heartbeat = CURRENT_TIMESTAMP
+           WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))${slotWhereEs}
+             AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+             AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))`,
+          slotVal
+            ? [targetScore, slotVal, submitTermId, sid, targetSub, ...slotParams, submitSessionAcad, submitTermName]
+            : [targetScore, submitTermId, sid, targetSub, ...slotParams, submitSessionAcad, submitTermName]
+        );
+
+        const sesCandidates = await dbAll(
+          `SELECT * FROM student_exam_sessions
+           WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?))${slotWhereEs}`,
+          [sid, targetSub, ...slotParams]
+        );
+        const termMatchedSes = await filterStudentExamSessionsByTerm(dbAll, sesCandidates, submitTermCtx);
+        if (termMatchedSes.length > 0) {
+          const sesIds = termMatchedSes.map(r => r.session_id);
+          const idPh = sesIds.map(() => '?').join(',');
+          await dbRun(
+            `UPDATE student_exam_sessions SET status = 'SUBMITTED', score = ?, ${slotVal ? 'assessment_slot = ?, ' : ''}exam_id = COALESCE(exam_id, ?), selected_answers_json = ? WHERE session_id IN (${idPh})`,
+            slotVal ? [targetScore, slotVal, submitTermId, answersData, ...sesIds] : [targetScore, submitTermId, answersData, ...sesIds]
+          );
         }
       }
     } catch (syncErr) {
@@ -1233,18 +1761,28 @@ const handleExamSubmit = async (req, res) => {
 
     // Primary upsert into student_sessions
     try {
-      await dbRun(sql, [studentId, regNo, configId, subject, answersStr, score]);
+      await dbRun(sql, [studentId, regNo, effectiveConfigId, subject, answersStr, score]);
     } catch (primaryErr) {
       console.warn('>>> [EXAM SUBMIT WARNING] Primary upsert failed, executing dynamic fallback:', primaryErr.message);
-      const fallbackSql = `
-        INSERT OR REPLACE INTO student_sessions (
-          id, student_id, reg_number, config_id, subject, answers_json, score, status, submitted_at
-        ) VALUES (
-          (SELECT id FROM student_sessions WHERE UPPER(TRIM(reg_number)) = ? AND (config_id = ? OR UPPER(TRIM(subject)) = UPPER(TRIM(?)))),
-          ?, ?, ?, ?, ?, ?, 'submitted', CURRENT_TIMESTAMP
-        );
-      `;
-      await dbRun(fallbackSql, [regNo, configId, subject, studentId, regNo, configId, subject, answersStr, score]);
+      const fallbackSql = effectiveConfigId
+        ? `
+          INSERT OR REPLACE INTO student_sessions (
+            id, student_id, reg_number, config_id, subject, answers_json, score, status, submitted_at
+          ) VALUES (
+            (SELECT id FROM student_sessions WHERE UPPER(TRIM(reg_number)) = ? AND config_id = ? LIMIT 1),
+            ?, ?, ?, ?, ?, ?, 'submitted', CURRENT_TIMESTAMP
+          );
+        `
+        : `
+          INSERT INTO student_sessions (
+            student_id, reg_number, config_id, subject, answers_json, score, status, submitted_at
+          ) VALUES (?, ?, NULL, ?, ?, ?, 'submitted', CURRENT_TIMESTAMP);
+        `;
+      if (effectiveConfigId) {
+        await dbRun(fallbackSql, [regNo, effectiveConfigId, studentId, regNo, effectiveConfigId, subject, answersStr, score]);
+      } else {
+        await dbRun(fallbackSql, [studentId, regNo, subject, answersStr, score]);
+      }
     }
 
     // Synchronize exam_sessions and student_exam_sessions
@@ -1253,8 +1791,8 @@ const handleExamSubmit = async (req, res) => {
     if (txStarted) {
       try { await dbRun('COMMIT'); } catch (_) {}
     }
-    console.log(`>>> [EXAM SUBMIT SUCCESS] Recorded submission for ${regNo} - ${subject} | Score: ${score}`);
-    return res.status(200).json({ success: true, message: 'Exam submitted and recorded successfully.', score: score });
+    console.log(`>>> [EXAM SUBMIT SUCCESS] Recorded submission for ${regNo} - ${subject} (${submitSessionAcad} • ${submitTermName}) | Score: ${score}`);
+    return res.status(200).json({ success: true, message: 'Exam submitted and recorded successfully.', score: score, session: submitSessionAcad, term: submitTermName });
   } catch (txErr) {
     if (txStarted) {
       try { await dbRun('ROLLBACK'); } catch (_) {}
@@ -1291,17 +1829,94 @@ router.get('/student/active-session', async (req, res, next) => {
             return res.status(404).json({ success: false, message: "Student not found." });
         }
 
-        const activeSes = await dbGet(
-            `SELECT * FROM student_exam_sessions WHERE student_id = ? AND status = 'IN_PROGRESS' ORDER BY session_id DESC LIMIT 1`,
+        const activeTermCtx = await resolveTermContext(dbGet, {
+            session: req.query.session,
+            term: req.query.term,
+            termId: req.query.term_id || req.query.termId
+        });
+
+        // Prioritize active unexpired retake session from examRetakeService matching CURRENT term/session (Zero-DB)
+        const studentRegNo = student.registration_no || student.reg_number || '';
+        const candidateRetakeRec = examRetakeService.getActiveRetakeSessionForStudent({
+            studentId: student.id,
+            regNumber: studentRegNo
+        });
+        const activeRetakeRec = (
+            candidateRetakeRec &&
+            candidateRetakeRec.activeRetakeSession &&
+            String(candidateRetakeRec.session || '').trim().toLowerCase() === activeTermCtx.session.toLowerCase() &&
+            String(candidateRetakeRec.term || '').trim().toLowerCase() === activeTermCtx.term.toLowerCase()
+        ) ? candidateRetakeRec : null;
+        if (activeRetakeRec && activeRetakeRec.activeRetakeSession) {
+            const activeRetake = activeRetakeRec.activeRetakeSession;
+            const node = workstationManager.resolveNode(req);
+            const lockState = workstationLockStore.getLockState({
+                nodeId: node?.node_id,
+                ip: node?.ip || workstationManager.extractClientIp(req),
+                studentReg: studentRegNo || node?.student_reg,
+                sessionId: activeRetake.retakeSessionId
+            });
+            const pausedSeconds = Math.floor((Number(lockState.effectivePausedMs) || 0) / 1000);
+            const remainingSeconds = Math.max(0, Math.floor((new Date(activeRetake.expiresAt).getTime() + pausedSeconds * 1000 - Date.now()) / 1000));
+            const calcPolicy = calculatorPolicyService.getPolicy({
+                session: activeRetakeRec.session,
+                term: activeRetakeRec.term,
+                className: activeRetakeRec.className || student.class,
+                subject: activeRetakeRec.subject,
+                assessmentType: activeRetakeRec.assessmentSlot
+            });
+
+            const retakeSessionData = {
+                id: activeRetake.retakeSessionId,
+                session_id: activeRetake.retakeSessionId,
+                student_id: student.id,
+                subject_name: activeRetakeRec.subject,
+                subject: activeRetakeRec.subject,
+                class: activeRetakeRec.className || student.class,
+                assessment_slot: activeRetakeRec.assessmentSlot,
+                session: activeRetakeRec.session,
+                term: activeRetakeRec.term,
+                status: 'IN_PROGRESS',
+                is_retake: true,
+                sitting_number: activeRetake.sittingNumber || 2,
+                current_question_index: activeRetake.currentQuestionIndex || 0,
+                started_at: activeRetake.startedAt,
+                expires_at: activeRetake.expiresAt,
+                duration_minutes: activeRetake.durationMinutes || 15,
+                duration_seconds: remainingSeconds,
+                calculatorMode: calcPolicy.calculatorMode,
+                calculator_mode: calcPolicy.calculatorMode,
+                lockState,
+                delivered_questions: activeRetake.deliveredQuestions || [],
+                selected_answers: activeRetake.answers || {}
+            };
+
+            return res.status(200).json({
+                success: true,
+                hasActiveSession: true,
+                has_active_session: true,
+                is_retake: true,
+                calculatorMode: calcPolicy.calculatorMode,
+                calculator_mode: calcPolicy.calculatorMode,
+                session: retakeSessionData,
+                active_session: retakeSessionData
+            });
+        }
+
+        const inProgressCandidates = await dbAll(
+            `SELECT * FROM student_exam_sessions WHERE student_id = ? AND status = 'IN_PROGRESS' ORDER BY session_id DESC`,
             [student.id]
         );
+        const termMatchedInProgress = await filterStudentExamSessionsByTerm(dbAll, inProgressCandidates, activeTermCtx);
+        const activeSes = termMatchedInProgress[0] || null;
 
         if (!activeSes) {
             return res.status(200).json({
                 success: true,
                 hasActiveSession: false,
                 has_active_session: false,
-                session: null,
+                session: activeTermCtx.session,
+                term: activeTermCtx.term,
                 active_session: null
             });
         }
@@ -1339,10 +1954,9 @@ router.get('/student/active-session', async (req, res, next) => {
         try { selectedAnswers = JSON.parse(activeSes.selected_answers_json || '{}'); } catch (_) {}
 
         const subjRec = await dbGet(`SELECT id FROM subjects WHERE LOWER(name) = LOWER(?)`, [activeSes.subject_name]);
-        const activeTermRec = await dbGet(`SELECT session, name FROM academic_terms WHERE is_current = 1 LIMIT 1`);
         const calcPolicy = calculatorPolicyService.getPolicy({
-            session: activeTermRec?.session || '2026/2027',
-            term: activeTermRec?.name || '1st Term',
+            session: activeTermCtx.session,
+            term: activeTermCtx.term,
             className: activeSes.class_name || student.class,
             subject: activeSes.subject_name,
             assessmentType: activeSes.assessment_slot || 'midterm_ca'
@@ -1356,6 +1970,10 @@ router.get('/student/active-session', async (req, res, next) => {
             subject_name: activeSes.subject_name,
             subject: activeSes.subject_name,
             class: activeSes.class_name || student.class,
+            assessment_slot: activeSes.assessment_slot || 'midterm_ca',
+            slot: activeSes.assessment_slot || 'midterm_ca',
+            session: activeTermCtx.session,
+            term: activeTermCtx.term,
             status: 'IN_PROGRESS',
             current_question_index: activeSes.current_question_index || 0,
             started_at: activeSes.started_at,
@@ -1373,6 +1991,8 @@ router.get('/student/active-session', async (req, res, next) => {
             success: true,
             hasActiveSession: true,
             has_active_session: true,
+            calculatorMode: calcPolicy.calculatorMode,
+            calculator_mode: calcPolicy.calculatorMode,
             session: sessionData,
             active_session: sessionData
         });
@@ -1392,6 +2012,21 @@ router.post('/student/exam/save-progress', async (req, res, next) => {
 
         if (!session_id || !student_id) {
             return res.status(400).json({ success: false, message: "session_id and student_id are required." });
+        }
+
+        if (examRetakeService.isRetakeSessionId(session_id) || examRetakeService.getRecordByRetakeSessionId(session_id)) {
+            const updatedRetake = examRetakeService.saveRetakeProgress({
+                sessionId: session_id,
+                studentId: student_id,
+                questionId: question_id,
+                selectedOption: selected_option,
+                answers: selected_answers,
+                currentQuestionIndex: current_question_index
+            });
+            if (!updatedRetake) {
+                return res.status(404).json({ success: false, message: "Active retake session not found." });
+            }
+            return res.status(200).json({ success: true, retake: true, timestamp: new Date().toISOString() });
         }
 
         const activeSes = await dbGet(
@@ -1468,10 +2103,21 @@ const handleStartExamSession = async (req, res, next) => {
         const normalizedSubject = String(subject).trim();
 
         // Look up student record
-        const studentRec = await dbGet(`SELECT id, class FROM students WHERE id = ?`, [student_id]);
+        const studentRec = await dbGet(`SELECT id, class, COALESCE(registration_no, reg_number) AS reg_number FROM students WHERE id = ?`, [student_id]);
         const studentClass = reqClass || (studentRec ? studentRec.class : null);
+        const studentRegNo = String(req.body.reg_number || req.body.regNumber || studentRec?.reg_number || '').trim().toUpperCase();
 
-        const examConfig = await resolveExamConfig(studentClass, normalizedSubject, req.body.session, req.body.term, req.body.assessment_slot || req.body.slot);
+        const startSessionSlot = examRetakeService.normalizeSlot(req.body.assessment_slot || req.body.assessmentSlot || req.body.slot || 'welcome_test');
+        const startTermCtx = await resolveTermContext(dbGet, {
+            session: req.body.session || req.body.academic_session,
+            term: req.body.term || req.body.academic_term,
+            termId: req.body.term_id || req.body.termId
+        });
+        const startSessionAcad = startTermCtx.session;
+        const startSessionTerm = startTermCtx.term;
+        const startTermId = startTermCtx.termId;
+
+        const examConfig = await resolveExamConfig(studentClass, normalizedSubject, startSessionAcad, startSessionTerm, startSessionSlot);
 
         // Check if subject is active for this class scope
         if (!examConfig.is_active) {
@@ -1481,34 +2127,19 @@ const handleStartExamSession = async (req, res, next) => {
             });
         }
 
-        // Check if student already submitted this specific subject
-        const checkSubmittedSql = `
-            SELECT session_id FROM student_exam_sessions 
-            WHERE student_id = ? AND LOWER(subject_name) = LOWER(?) AND status = 'SUBMITTED'
-        `;
-        const alreadySubmitted = await dbGet(checkSubmittedSql, [student_id, normalizedSubject]);
-
-        if (alreadySubmitted) {
-            return res.status(403).json({
-                success: false,
-                message: `You have already completed the exam paper for ${normalizedSubject}.`
-            });
-        }
-
-        // Check for an ongoing active unexpired session in student_exam_sessions
-        const checkActiveSesSql = `
-            SELECT * FROM student_exam_sessions 
-            WHERE student_id = ? AND LOWER(subject_name) = LOWER(?) AND status = 'IN_PROGRESS'
-            ORDER BY session_id DESC LIMIT 1
-        `;
-        const activeSes = await dbGet(checkActiveSesSql, [student_id, normalizedSubject]);
+        // Check Zero-DB examRetakeService first
+        const retakeRec = studentRegNo
+            ? examRetakeService.getRecord({
+                session: startSessionAcad,
+                term: startSessionTerm,
+                subject: normalizedSubject,
+                assessmentSlot: startSessionSlot,
+                regNumber: studentRegNo
+            })
+            : null;
 
         const now = new Date();
         const durationMinutes = Number(examConfig.duration_minutes || 15);
-
-        const startSessionSlot = req.body.assessment_slot || req.body.slot || 'welcome_test';
-        const startSessionAcad = req.body.session || '2026/2027';
-        const startSessionTerm = req.body.term || '1st Term';
         const startCalcPolicy = calculatorPolicyService.getPolicy({
             session: startSessionAcad,
             term: startSessionTerm,
@@ -1516,6 +2147,94 @@ const handleStartExamSession = async (req, res, next) => {
             subject: normalizedSubject,
             assessmentType: startSessionSlot
         });
+
+        if (retakeRec && retakeRec.activeRetakeSession) {
+            const activeRetake = retakeRec.activeRetakeSession;
+            const node = workstationManager.resolveNode(req);
+            const lockState = workstationLockStore.getLockState({
+                nodeId: node?.node_id,
+                ip: node?.ip || workstationManager.extractClientIp(req),
+                studentReg: studentRegNo || node?.student_reg,
+                sessionId: activeRetake.retakeSessionId
+            });
+            const pausedSeconds = Math.floor((Number(lockState.effectivePausedMs) || 0) / 1000);
+            const remainingSeconds = Math.max(0, Math.floor((new Date(activeRetake.expiresAt).getTime() + pausedSeconds * 1000 - now.getTime()) / 1000));
+            const delivered = Array.isArray(activeRetake.deliveredQuestions) ? activeRetake.deliveredQuestions : [];
+
+            return res.status(200).json({
+                success: true,
+                is_resumed: true,
+                is_retake: true,
+                sitting_number: activeRetake.sittingNumber || 2,
+                session_id: activeRetake.retakeSessionId,
+                subject: normalizedSubject,
+                class: studentClass,
+                assessment_slot: startSessionSlot,
+                slot: startSessionSlot,
+                session: startSessionAcad,
+                term: startSessionTerm,
+                assessment_mode: examConfig.assessment_mode,
+                delivery_count: delivered.length,
+                duration_minutes: durationMinutes,
+                duration_seconds: remainingSeconds,
+                calculatorMode: startCalcPolicy.calculatorMode,
+                calculator_mode: startCalcPolicy.calculatorMode,
+                lockState,
+                expires_at: activeRetake.expiresAt,
+                current_question_index: activeRetake.currentQuestionIndex || 0,
+                questions: delivered,
+                question_order: delivered.map(q => q.id),
+                selected_answers: activeRetake.answers || {}
+            });
+        }
+
+        const isPendingRetakeStart = Boolean(retakeRec && retakeRec.retakeAllowed);
+
+        // Check if student already submitted this specific subject & slot IN THIS SESSION & TERM (bypassed when retakeAllowed)
+        if (!isPendingRetakeStart) {
+            const submittedSesCandidates = await dbAll(
+                `SELECT * FROM student_exam_sessions 
+                 WHERE student_id = ? AND LOWER(subject_name) = LOWER(?)
+                   AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                   AND status = 'SUBMITTED'`,
+                [student_id, normalizedSubject, startSessionSlot, startSessionSlot, startSessionSlot]
+            );
+            const termMatchedSubmittedSes = await filterStudentExamSessionsByTerm(dbAll, submittedSesCandidates, startTermCtx);
+            let alreadySubmitted = termMatchedSubmittedSes[0] || null;
+            if (!alreadySubmitted) {
+                alreadySubmitted = await dbGet(
+                    `SELECT id FROM exam_sessions
+                     WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))
+                       AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                       AND (status = 'submitted' OR is_locked = 1)
+                     LIMIT 1`,
+                    [student_id, normalizedSubject, startSessionSlot, startSessionSlot, startSessionSlot, startSessionAcad, startSessionTerm]
+                );
+            }
+
+            if (alreadySubmitted) {
+                return res.status(403).json({
+                    success: false,
+                    message: `You have already completed the exam paper for ${normalizedSubject} in ${startSessionTerm}.`
+                });
+            }
+        }
+
+        // Check for an ongoing active unexpired session in student_exam_sessions scoped to this term (only when not starting a fresh retake)
+        const activeSesCandidates = !isPendingRetakeStart
+            ? await dbAll(
+                `SELECT * FROM student_exam_sessions 
+                 WHERE student_id = ? AND LOWER(subject_name) = LOWER(?)
+                   AND (assessment_slot IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                   AND status = 'IN_PROGRESS'
+                 ORDER BY session_id DESC`,
+                [student_id, normalizedSubject, startSessionSlot, startSessionSlot, startSessionSlot]
+            )
+            : [];
+        const termMatchedActiveSes = await filterStudentExamSessionsByTerm(dbAll, activeSesCandidates, startTermCtx);
+        const activeSes = termMatchedActiveSes[0] || null;
 
         if (activeSes) {
             const node = workstationManager.resolveNode(req);
@@ -1566,9 +2285,18 @@ const handleStartExamSession = async (req, res, next) => {
             });
         }
 
-        // If no active session, sample questions
-        let querySql = `SELECT id, question_text, option_a, option_b, option_c, option_d, correct_answer, diagram_image_url, instruction, passage FROM questions WHERE LOWER(subject) = LOWER(?)`;
-        const queryParams = [normalizedSubject];
+        // If no active session, sample questions (scoped strictly to session, term, and assessment_slot)
+        const slotSqlClause = ` AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))`;
+        const baseQuestionSql = `
+            SELECT id, question_text, option_a, option_b, option_c, option_d, correct_answer, marks, diagram_image_url, instruction, passage
+            FROM questions
+            WHERE LOWER(subject) = LOWER(?)
+              AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+              AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+              ${slotSqlClause}
+        `;
+        let querySql = baseQuestionSql;
+        const queryParams = [normalizedSubject, startSessionAcad, startSessionTerm, startSessionSlot, startSessionSlot, startSessionSlot];
 
         if (studentClass) {
             const baseTier = studentClass.replace(/\s+(Science|Art|Commercial|Gold|Silver|Diamond)$/i, '').trim();
@@ -1579,8 +2307,8 @@ const handleStartExamSession = async (req, res, next) => {
         let rawQuestions = await dbAll(querySql, queryParams);
         if (rawQuestions.length === 0 && studentClass) {
             rawQuestions = await dbAll(
-                `SELECT id, question_text, option_a, option_b, option_c, option_d, correct_answer, diagram_image_url, instruction, passage FROM questions WHERE LOWER(subject) = LOWER(?)`,
-                [normalizedSubject]
+                baseQuestionSql,
+                [normalizedSubject, startSessionAcad, startSessionTerm, startSessionSlot, startSessionSlot, startSessionSlot]
             );
         }
 
@@ -1589,6 +2317,7 @@ const handleStartExamSession = async (req, res, next) => {
         sampled = sampled.slice(0, targetN);
 
         const optionMappingObj = {};
+        const marksMap = {};
         const deliveredQuestions = sampled.map(q => {
             const rawOpts = [
                 { key: 'A', text: q.option_a },
@@ -1605,6 +2334,7 @@ const handleStartExamSession = async (req, res, next) => {
                 shuffledOptions: [shuffledOpts[0].text, shuffledOpts[1].text, shuffledOpts[2].text, shuffledOpts[3].text],
                 correctKey: newCorrectKey
             };
+            marksMap[String(q.id)] = q.marks || 1;
 
             return {
                 id: q.id,
@@ -1614,28 +2344,71 @@ const handleStartExamSession = async (req, res, next) => {
                 option_c: shuffledOpts[2].text,
                 option_d: shuffledOpts[3].text,
                 diagram_filename: q.diagram_image_url || null,
-                diagram_url: q.diagram_image_url || null
+                diagram_url: q.diagram_image_url || null,
+                instruction: q.instruction || null,
+                passage: q.passage || null
             };
         });
+
+        const insertSlot = startSessionSlot;
+        const insertSession = startSessionAcad;
+        const insertTerm = startSessionTerm;
+
+        if (isPendingRetakeStart && retakeRec) {
+            const updatedRetake = examRetakeService.startRetakeSession({
+                session: insertSession,
+                term: insertTerm,
+                subject: normalizedSubject,
+                assessmentSlot: insertSlot,
+                regNumber: retakeRec.regNumber || studentRegNo,
+                studentId: student_id,
+                durationMinutes,
+                deliveredQuestions,
+                optionMapping: optionMappingObj,
+                marksMap,
+                workstationIp: clientIp
+            });
+            const activeRetake = updatedRetake?.activeRetakeSession;
+            const retakeSessionId = activeRetake?.retakeSessionId || `RETAKE-${Date.now()}`;
+            return res.status(200).json({
+                success: true,
+                is_resumed: false,
+                is_retake: true,
+                sitting_number: activeRetake?.sittingNumber || 2,
+                session_id: retakeSessionId,
+                subject: normalizedSubject,
+                class: studentClass,
+                assessment_slot: insertSlot,
+                slot: insertSlot,
+                session: insertSession,
+                term: insertTerm,
+                assessment_mode: examConfig.assessment_mode,
+                delivery_count: deliveredQuestions.length,
+                duration_minutes: durationMinutes,
+                duration_seconds: durationMinutes * 60,
+                calculatorMode: startCalcPolicy.calculatorMode,
+                calculator_mode: startCalcPolicy.calculatorMode,
+                lockState: workstationLockStore.getLockState({ sessionId: retakeSessionId, studentReg: studentRegNo }),
+                questions: deliveredQuestions,
+                question_order: deliveredQuestions.map(q => q.id),
+                selected_answers: {}
+            });
+        }
 
         const startedAtStr = now.toISOString();
         const expiresAt = new Date(now.getTime() + durationMinutes * 60 * 1000);
         const expiresAtStr = expiresAt.toISOString();
 
-        const insertSlot = req.body.assessment_slot || req.body.slot || 'welcome_test';
-        const insertSession = req.body.session || '2026/2027';
-        const insertTerm = req.body.term || '1st Term';
-
         const insertSes = await dbRun(
-            `INSERT INTO student_exam_sessions (student_id, subject_name, class_name, assessment_slot, status, started_at, expires_at, duration_minutes, delivered_questions_json, selected_answers_json, workstation_ip) VALUES (?, ?, ?, ?, 'IN_PROGRESS', ?, ?, ?, ?, '{}', ?)`,
-            [student_id, normalizedSubject, studentClass, insertSlot, startedAtStr, expiresAtStr, durationMinutes, JSON.stringify(deliveredQuestions), clientIp]
+            `INSERT INTO student_exam_sessions (student_id, exam_id, subject_name, class_name, assessment_slot, status, started_at, expires_at, duration_minutes, delivered_questions_json, selected_answers_json, workstation_ip) VALUES (?, ?, ?, ?, ?, 'IN_PROGRESS', ?, ?, ?, ?, '{}', ?)`,
+            [student_id, startTermId, normalizedSubject, studentClass, insertSlot, startedAtStr, expiresAtStr, durationMinutes, JSON.stringify(deliveredQuestions), clientIp]
         );
         const newSessionId = insertSes.lastID;
 
         // Also insert into legacy exam_sessions for backward compatibility
         await dbRun(
-            `INSERT INTO exam_sessions (student_id, workstation_ip, login_time, status, is_locked, subject, assessment_slot, duration_minutes, question_order, option_mapping, session, term) VALUES (?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?)`,
-            [student_id, clientIp, startedAtStr, normalizedSubject, insertSlot, durationMinutes, JSON.stringify(deliveredQuestions.map(q => q.id)), JSON.stringify(optionMappingObj), insertSession, insertTerm]
+            `INSERT INTO exam_sessions (student_id, workstation_ip, login_time, status, is_locked, subject, assessment_slot, duration_minutes, question_order, option_mapping, session, term, term_id) VALUES (?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [student_id, clientIp, startedAtStr, normalizedSubject, insertSlot, durationMinutes, JSON.stringify(deliveredQuestions.map(q => q.id)), JSON.stringify(optionMappingObj), insertSession, insertTerm, startTermId]
         );
 
         return res.status(200).json({

@@ -24,6 +24,12 @@ const { parseDocxBuffer, parsePlainText, deleteDiagramFiles, cleanupOrphanedDiag
 const workstationManager = require('./services/workstationManager');
 const questionCache = require('./services/questionCache');
 const calculatorPolicyService = require('./services/calculatorPolicyService');
+const examRetakeService = require('./services/examRetakeService');
+const workstationLockStore = require('./services/workstationLockStore');
+const {
+    resolveTermContext,
+    filterStudentExamSessionsByTerm
+} = require('./services/termContextHelper');
 
 // Configure Multer memory storage for uploaded documents
 const upload = multer({ 
@@ -1227,7 +1233,7 @@ router.post('/classes/upload-roster', upload.single('file'), handleUploadRosterP
 // End-of-Exam Score Aggregator & Isolated Report View
 // GET /api/admin/reports/class-subject-summary
 // --------------------------------------------------------------------------
-async function getObtainableScore(className, subjectName, questionOrderStr = null, slotName = null) {
+async function getObtainableScore(className, subjectName, questionOrderStr = null, slotName = null, session = null, term = null) {
     if (questionOrderStr) {
         try {
             const parsed = typeof questionOrderStr === 'string' ? JSON.parse(questionOrderStr) : questionOrderStr;
@@ -1250,12 +1256,16 @@ async function getObtainableScore(className, subjectName, questionOrderStr = nul
         const normSubject = normalizeSubjectName(subjectName);
         const normSlot = normalizeSlotName(slotName);
         const clsTrim = (className && className !== 'ALL') ? className.trim() : null;
+        const sessTrim = session ? String(session).trim() : null;
+        const termTrim = term ? String(term).trim() : null;
 
         const unifiedRow = await dbGet(`
             SELECT
                 (SELECT custom_count FROM assessment_configs 
                  WHERE (? IS NULL OR LOWER(class) = LOWER(?) OR class IS NULL) 
                    AND LOWER(subject) = LOWER(?) 
+                   AND (? IS NULL OR LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?)))
+                   AND (? IS NULL OR LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?)))
                    AND (? IS NOT NULL AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment')))
                  ORDER BY class DESC LIMIT 1) AS custom_count,
                 (SELECT delivery_count FROM exam_configs 
@@ -1265,11 +1275,13 @@ async function getObtainableScore(className, subjectName, questionOrderStr = nul
                 (SELECT COUNT(*) FROM questions 
                  WHERE LOWER(subject) = LOWER(?)
                    AND (? IS NULL OR class IS NULL OR LOWER(class) = LOWER(?) OR LOWER(?) LIKE LOWER(class) || '%' OR LOWER(class) LIKE LOWER(?) || '%')
+                   AND (? IS NULL OR LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?)))
+                   AND (? IS NULL OR LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?)))
                    AND (? IS NULL OR LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))) AS question_count
         `, [
-            clsTrim, clsTrim, normSubject, normSlot, normSlot, normSlot, normSlot,
+            clsTrim, clsTrim, normSubject, sessTrim, sessTrim, termTrim, termTrim, normSlot, normSlot, normSlot, normSlot,
             clsTrim, clsTrim, normSubject,
-            normSubject, clsTrim, clsTrim, clsTrim, clsTrim, normSlot, normSlot, normSlot, normSlot
+            normSubject, clsTrim, clsTrim, clsTrim, clsTrim, sessTrim, sessTrim, termTrim, termTrim, normSlot, normSlot, normSlot, normSlot
         ]);
 
         if (unifiedRow) {
@@ -1292,17 +1304,17 @@ function normalizeSlotName(slot) {
     const s = String(slot).trim().toLowerCase();
     if (s.includes('welcome') || s.includes('mock') || s === '1' || s.startsWith('1.') || s.startsWith('1 -') || s.startsWith('1:')) return 'welcome_test';
     if (s.includes('mid-term') || s.includes('midterm') || s.includes('ca') || s === '2' || s.startsWith('2.') || s.startsWith('2 -') || s.startsWith('2:')) return 'midterm_ca';
-    if (s.includes('terminal') || s.includes('examination') || s.includes('exam') || s === '3' || s.startsWith('3.') || s.startsWith('3 -') || s.startsWith('3:')) return 'examination';
     if (s.includes('custom') || s === '4' || s.startsWith('4.') || s.startsWith('4 -') || s.startsWith('4:')) return 'custom_assessment';
+    if (s.includes('terminal') || s.includes('examination') || s.includes('exam') || s === '3' || s.startsWith('3.') || s.startsWith('3 -') || s.startsWith('3:')) return 'examination';
     return s;
 }
 
 /**
  * Cached helper for getObtainableScore to eliminate N+1 database queries in list rendering loops.
  * 1. Derives obtainable score from in-memory questionOrderStr (0 DB queries).
- * 2. Fallbacks to caching by `${className}|${subjectName}|${slotName}` in the provided Map (1 DB query per unique combination).
+ * 2. Fallbacks to caching by `${normSession}|${normTerm}|${baseClass}|${normSub}|${normSlot}` in the provided Map.
  */
-async function getCachedObtainableScore(cache, className, subjectName, questionOrderStr = null, slotName = null) {
+async function getCachedObtainableScore(cache, className, subjectName, questionOrderStr = null, slotName = null, session = null, term = null) {
     if (questionOrderStr) {
         try {
             const parsed = typeof questionOrderStr === 'string' ? JSON.parse(questionOrderStr) : questionOrderStr;
@@ -1326,32 +1338,30 @@ async function getCachedObtainableScore(cache, className, subjectName, questionO
     const baseClass = tierMatch ? tierMatch[1].replace(/\s+/g, ' ').toLowerCase() : normClass;
     const normSub = (subjectName || '').trim().toLowerCase();
     const normSlot = normalizeSlotName(slotName) || '';
-    const cacheKey = `${baseClass}|${normSub}|${normSlot}`;
+    const normSession = (session || '').trim().toLowerCase();
+    const normTerm = (term || '').trim().toLowerCase();
+    const cacheKey = `${normSession}|${normTerm}|${baseClass}|${normSub}|${normSlot}`;
 
     if (cache) {
         if (cache.has(cacheKey)) {
             return await cache.get(cacheKey);
         }
-        const fetchPromise = getObtainableScore(baseClass || className, subjectName, null, slotName);
+        const fetchPromise = getObtainableScore(baseClass || className, subjectName, null, slotName, session, term);
         cache.set(cacheKey, fetchPromise);
         return await fetchPromise;
     }
 
-    return await getObtainableScore(baseClass || className, subjectName, null, slotName);
+    return await getObtainableScore(baseClass || className, subjectName, null, slotName, session, term);
 }
 
 router.get('/reports/class-subject-summary', async (req, res, next) => {
     try {
-        const { class_id, class: classParam, subject_id, subject: subjectParam, academic_term_id, term: termParam, assessment_slot: slotParam } = req.query;
+        const { class_id, class: classParam, subject_id, subject: subjectParam, academic_term_id, term_id, term: termParam, session: sessionParam, assessment_slot: slotParam } = req.query;
         const targetAssessmentSlot = normalizeSlotName(slotParam);
 
-        // Resolve active term, class, and subject concurrently
-        const [activeTermRow, targetClassRow, targetSubjectRow] = await Promise.all([
-            academic_term_id
-                ? dbGet(`SELECT id, name, session FROM academic_terms WHERE id = ?`, [academic_term_id])
-                : (termParam
-                    ? dbGet(`SELECT id, name, session FROM academic_terms WHERE LOWER(name) = LOWER(?)`, [termParam.trim()])
-                    : dbGet(`SELECT id, name, session FROM academic_terms WHERE is_current = 1 ORDER BY id DESC LIMIT 1`)),
+        // Resolve active term/session, class, and subject concurrently
+        const [termCtx, targetClassRow, targetSubjectRow] = await Promise.all([
+            resolveTermContext(dbGet, { session: sessionParam, term: termParam, termId: academic_term_id || term_id }),
             class_id
                 ? dbGet(`SELECT id, name FROM classes WHERE id = ?`, [class_id])
                 : (classParam && classParam !== 'ALL' ? dbGet(`SELECT id, name FROM classes WHERE LOWER(name) = LOWER(?)`, [classParam.trim()]) : Promise.resolve(null)),
@@ -1360,22 +1370,44 @@ router.get('/reports/class-subject-summary', async (req, res, next) => {
                 : (subjectParam && subjectParam !== 'ALL' ? dbGet(`SELECT id, name FROM subjects WHERE LOWER(name) = LOWER(?)`, [subjectParam.trim()]) : Promise.resolve(null))
         ]);
 
-        const activeTerm = activeTermRow || { id: 1, name: '1st Term', session: '2026/2027' };
+        const effectiveSession = termCtx.session;
+        const effectiveTerm = termCtx.term;
+        const resolvedTermId = termCtx.termId || 1;
         const className = targetClassRow ? targetClassRow.name : (classParam && classParam !== 'ALL' ? classParam.trim() : 'SS 1 Art');
         const resolvedClassId = targetClassRow ? targetClassRow.id : null;
         const subjectName = targetSubjectRow ? targetSubjectRow.name : (subjectParam && subjectParam !== 'ALL' ? subjectParam.trim() : 'Mathematics');
         const resolvedSubjectId = targetSubjectRow ? targetSubjectRow.id : null;
         const normSubject = normalizeSubjectName(subjectName);
 
-        // Pre-fetch obtainable score once for the class & subject context
-        const defaultObtainable = await getObtainableScore(className, normSubject, null, targetAssessmentSlot);
+        // Pre-fetch obtainable score once for the term, class & subject context
+        const defaultObtainable = await getObtainableScore(className, normSubject, null, targetAssessmentSlot, effectiveSession, effectiveTerm);
 
-        // If targetAssessmentSlot specified and obtainable score is 0 (0 questions exist), early return 0 submissions
-        if (targetAssessmentSlot && defaultObtainable === 0) {
-            const studentsRoster = await dbAll(
-                `SELECT id, COALESCE(registration_no, reg_number) AS reg_number, surname, first_name, class FROM students WHERE (LOWER(class) = LOWER(?) OR LOWER(class) LIKE LOWER(?) || '%' OR class_id = ?) ORDER BY UPPER(surname) ASC, UPPER(first_name) ASC`,
-                [className, className, resolvedClassId]
+        // Check if this specific term/slot actually has questions in the bank
+        let slotQuestionCount = defaultObtainable;
+        if (targetAssessmentSlot) {
+            const qTermCount = await dbGet(
+                `SELECT COUNT(*) AS cnt FROM questions
+                 WHERE LOWER(subject) = LOWER(?)
+                   AND (class IS NULL OR LOWER(class) = LOWER(?) OR LOWER(?) LIKE LOWER(class) || '%' OR LOWER(class) LIKE LOWER(?) || '%')
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                   AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))`,
+                [normSubject, className, className, className, effectiveSession, effectiveTerm, targetAssessmentSlot, targetAssessmentSlot, targetAssessmentSlot]
             );
+            slotQuestionCount = qTermCount ? qTermCount.cnt : 0;
+        }
+
+        // Fetch full class roster ordered alphabetically
+        const studentsRoster = await dbAll(
+            `SELECT id, COALESCE(registration_no, reg_number) AS reg_number, surname, first_name, class, assigned_subject
+             FROM students
+             WHERE (LOWER(class) = LOWER(?) OR LOWER(class) LIKE LOWER(?) || '%' OR class_id = ?)
+             ORDER BY UPPER(surname) ASC, UPPER(first_name) ASC`,
+            [className, className, resolvedClassId]
+        );
+
+        // If targetAssessmentSlot specified and no questions exist for this term, return clean Not Taken roster
+        if (targetAssessmentSlot && (defaultObtainable === 0 || slotQuestionCount === 0)) {
             return res.status(200).json({
                 success: true,
                 metadata: {
@@ -1383,9 +1415,10 @@ router.get('/reports/class-subject-summary', async (req, res, next) => {
                     class_id: resolvedClassId,
                     subject_name: normSubject,
                     subject_id: resolvedSubjectId,
-                    academic_session: activeTerm.session,
-                    academic_term: activeTerm.name,
-                    academic_term_id: activeTerm.id,
+                    academic_session: effectiveSession,
+                    academic_term: effectiveTerm,
+                    academic_term_id: resolvedTermId,
+                    assessment_slot: targetAssessmentSlot || 'ALL',
                     total_candidates: studentsRoster.length,
                     submissions_count: 0,
                     total_obtainable_marks: defaultObtainable
@@ -1411,48 +1444,110 @@ router.get('/reports/class-subject-summary', async (req, res, next) => {
             });
         }
 
-        // Unified candidate roster query over both exam_sessions and student_exam_sessions
-        // Strict assessment_slot filtering on JOINs to prevent cross-slot contamination
-        const querySql = `
-            SELECT 
-                s.id,
-                COALESCE(s.registration_no, s.reg_number) AS reg_number,
-                s.surname,
-                s.first_name,
-                s.class,
-                s.assigned_subject,
-                COALESCE(es.id, ses.session_id) AS session_id,
-                COALESCE(es.score, ses.score) AS score,
-                COALESCE(es.status, ses.status) AS raw_status,
-                COALESCE(es.question_order, ses.delivered_questions_json) AS question_order,
-                COALESCE(es.login_time, ses.started_at) AS login_time
-            FROM students s
-            LEFT JOIN exam_sessions es ON s.id = es.student_id AND LOWER(es.subject) = LOWER(?)
-                AND (? IS NULL OR es.assessment_slot = ?)
-            LEFT JOIN student_exam_sessions ses ON s.id = ses.student_id AND LOWER(ses.subject_name) = LOWER(?)
-                AND (? IS NULL OR ses.assessment_slot = ?)
-            WHERE (LOWER(s.class) = LOWER(?) OR LOWER(s.class) LIKE LOWER(?) || '%' OR s.class_id = ?)
-            ORDER BY UPPER(s.surname) ASC, UPPER(s.first_name) ASC
-        `;
+        // Fetch strictly term-scoped sessions from exam_sessions and student_exam_sessions (zero cross-term leakage)
+        const studentIds = studentsRoster.map(s => s.id);
+        const esMap = new Map();
+        const sesMap = new Map();
 
-        const candidatesRaw = await dbAll(querySql, [normSubject, targetAssessmentSlot, targetAssessmentSlot, normSubject, targetAssessmentSlot, targetAssessmentSlot, className, className, resolvedClassId]);
+        if (studentIds.length > 0) {
+            const idPh = studentIds.map(() => '?').join(',');
+            const slotFilterSql = targetAssessmentSlot
+                ? ` AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))`
+                : '';
+            const slotParams = targetAssessmentSlot ? [targetAssessmentSlot, targetAssessmentSlot, targetAssessmentSlot] : [];
+
+            const [esRows, rawSesRows] = await Promise.all([
+                dbAll(
+                    `SELECT id AS session_id, student_id, score, status, assessment_slot, question_order, login_time
+                     FROM exam_sessions
+                     WHERE student_id IN (${idPh})
+                       AND LOWER(subject) = LOWER(?)
+                       ${slotFilterSql}
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                     ORDER BY (CASE WHEN LOWER(status) = 'submitted' THEN 0 WHEN LOWER(status) = 'expired' THEN 1 ELSE 2 END) ASC, id DESC`,
+                    [...studentIds, normSubject, ...slotParams, effectiveSession, effectiveTerm]
+                ),
+                dbAll(
+                    `SELECT *
+                     FROM student_exam_sessions
+                     WHERE student_id IN (${idPh})
+                       AND LOWER(subject_name) = LOWER(?)
+                       ${slotFilterSql}
+                     ORDER BY (CASE WHEN status = 'SUBMITTED' THEN 0 WHEN status = 'EXPIRED' THEN 1 ELSE 2 END) ASC, session_id DESC`,
+                    [...studentIds, normSubject, ...slotParams]
+                )
+            ]);
+
+            for (const row of (esRows || [])) {
+                if (!esMap.has(row.student_id)) esMap.set(row.student_id, row);
+            }
+
+            const termMatchedSesRows = await filterStudentExamSessionsByTerm(dbAll, rawSesRows || [], termCtx);
+            for (const row of termMatchedSesRows) {
+                if (!sesMap.has(row.student_id)) sesMap.set(row.student_id, row);
+            }
+        }
+
+        const candidatesRaw = studentsRoster.map(s => {
+            const es = esMap.get(s.id);
+            const ses = sesMap.get(s.id);
+            const esSubmitted = es && (String(es.status).toLowerCase() === 'submitted' || es.score !== null);
+            const sesSubmitted = ses && (String(ses.status).toUpperCase() === 'SUBMITTED' || ses.score !== null);
+            const primary = (sesSubmitted && !esSubmitted) ? ses : (es || ses || null);
+
+            return {
+                id: s.id,
+                reg_number: s.reg_number,
+                surname: s.surname,
+                first_name: s.first_name,
+                class: s.class,
+                assigned_subject: s.assigned_subject,
+                session_id: primary ? primary.session_id : null,
+                score: es?.score ?? ses?.score ?? null,
+                raw_status: (esSubmitted || sesSubmitted) ? 'submitted' : (primary?.status || null),
+                assessment_slot: es?.assessment_slot || ses?.assessment_slot || targetAssessmentSlot || null,
+                question_order: es?.question_order || ses?.delivered_questions_json || null,
+                login_time: es?.login_time || ses?.started_at || null
+            };
+        });
 
         const obtainableCache = new Map();
-        const defaultKey = `${(className || '').trim().toLowerCase()}|${(normSubject || '').trim().toLowerCase()}|${normalizeSlotName(targetAssessmentSlot) || ''}`;
+        const defaultKey = `${effectiveSession.toLowerCase()}|${effectiveTerm.toLowerCase()}|${(className || '').trim().toLowerCase()}|${(normSubject || '').trim().toLowerCase()}|${normalizeSlotName(targetAssessmentSlot) || ''}`;
         obtainableCache.set(defaultKey, Promise.resolve(defaultObtainable));
 
         let submissionsCount = 0;
         const formattedCandidates = await Promise.all(candidatesRaw.map(async (c, idx) => {
             const rawScore = (c.score !== null && c.score !== undefined) ? Number(c.score) : null;
             const statusLower = String(c.raw_status || '').toLowerCase();
-            const hasSubmitted = statusLower === 'submitted' || statusLower === 'expired' || rawScore !== null;
+            const obtainable = await getCachedObtainableScore(obtainableCache, c.class || className, normSubject, c.question_order, targetAssessmentSlot || c.assessment_slot, effectiveSession, effectiveTerm) || defaultObtainable;
+
+            const enriched = examRetakeService.enrichBroadsheetRow({
+                session: effectiveSession,
+                term: effectiveTerm,
+                className: c.class || className,
+                subject: normSubject,
+                assessmentSlot: targetAssessmentSlot || c.assessment_slot || 'welcome_test',
+                regNumber: c.reg_number,
+                dbScore: rawScore,
+                dbObtainable: obtainable,
+                dbStatus: statusLower === 'submitted' || statusLower === 'expired' || rawScore !== null ? 'submitted' : (statusLower || 'not_taken'),
+                dbSubmittedAt: c.login_time || null
+            });
+
+            const finalScore = enriched.officialScore !== null && enriched.officialScore !== undefined ? enriched.officialScore : rawScore;
+            const finalObtainable = enriched.officialTotal || obtainable;
+            const hasSubmitted = enriched.retakeInProgress
+                ? true
+                : (statusLower === 'submitted' || statusLower === 'expired' || finalScore !== null);
             if (hasSubmitted) submissionsCount++;
 
-            const obtainable = await getCachedObtainableScore(obtainableCache, c.class || className, normSubject, c.question_order, targetAssessmentSlot) || defaultObtainable;
-            const pct = rawScore !== null ? Number(((rawScore / obtainable) * 100).toFixed(1)) : null;
+            const pct = finalScore !== null ? Number(((finalScore / finalObtainable) * 100).toFixed(1)) : null;
 
             let statusStr = 'Not Taken';
-            if (hasSubmitted) {
+            if (enriched.retakeInProgress) {
+                statusStr = '2nd Sitting Active';
+            } else if (hasSubmitted) {
                 statusStr = 'Submitted';
             } else if (statusLower === 'active' || statusLower === 'in_progress') {
                 statusStr = 'Active Session';
@@ -1470,16 +1565,34 @@ router.get('/reports/class-subject-summary', async (req, res, next) => {
                 surname: surnameUpper,
                 first_name: firstNameTrim,
                 full_name: firstNameTrim ? `${surnameUpper}, ${firstNameTrim}` : surnameUpper,
-                raw_score: rawScore,
-                score: rawScore,
-                total_marks: obtainable,
-                obtainable_score: obtainable,
+                raw_score: finalScore,
+                score: finalScore,
+                total_marks: finalObtainable,
+                obtainable_score: finalObtainable,
                 percentage: pct !== null ? `${pct}%` : 'N/A',
                 pct_value: pct,
                 status: statusStr,
-                submission_time: c.login_time || null
+                submission_time: c.login_time || null,
+                sittings: enriched.sittings,
+                hasRetake: enriched.hasRetake,
+                retakeCount: enriched.retakeCount,
+                retakeAllowed: enriched.retakeAllowed,
+                retakeInProgress: enriched.retakeInProgress,
+                activePolicy: enriched.activePolicy,
+                officialScore: enriched.officialScore,
+                officialTotal: enriched.officialTotal,
+                officialPercentage: enriched.officialPercentage,
+                firstSittingScore: enriched.firstSittingScore
             };
         }));
+
+        const scopePolicyEntry = examRetakeService.getScopePolicy({
+            session: effectiveSession,
+            term: effectiveTerm,
+            className: className || 'ALL',
+            subject: normSubject,
+            assessmentSlot: targetAssessmentSlot || 'welcome_test'
+        });
 
         return res.status(200).json({
             success: true,
@@ -1488,12 +1601,14 @@ router.get('/reports/class-subject-summary', async (req, res, next) => {
                 class_id: resolvedClassId,
                 subject_name: normSubject,
                 subject_id: resolvedSubjectId,
-                academic_session: activeTerm.session,
-                academic_term: activeTerm.name,
-                academic_term_id: activeTerm.id,
+                academic_session: effectiveSession,
+                academic_term: effectiveTerm,
+                academic_term_id: resolvedTermId,
+                assessment_slot: targetAssessmentSlot || 'ALL',
                 total_candidates: formattedCandidates.length,
                 submissions_count: submissionsCount,
-                total_obtainable_marks: defaultObtainable
+                total_obtainable_marks: defaultObtainable,
+                official_policy: scopePolicyEntry.policy
             },
             candidates: formattedCandidates
         });
@@ -1512,10 +1627,20 @@ router.get('/results', async (req, res, next) => {
         const targetClass = req.query.class || req.query.classTier || null;
         const targetSubject = req.query.subject || null;
         const targetSlot = req.query.slot || req.query.slotName || req.query.assessment_slot || null;
-        const academicSession = req.query.session || '2026/2027';
-        const academicTerm = req.query.term || '1st Term';
+        const academicSessionParam = req.query.session ? String(req.query.session).trim() : null;
+        const academicTermParam = req.query.term ? String(req.query.term).trim() : null;
+        const academicTermIdParam = req.query.academic_term_id || req.query.term_id || req.query.termId || null;
+
+        const termCtx = await resolveTermContext(dbGet, {
+            session: academicSessionParam,
+            term: academicTermParam,
+            termId: academicTermIdParam
+        });
+        const academicSession = termCtx.session;
+        const academicTerm = termCtx.term;
 
         let normSlot = normalizeSlotName(targetSlot);
+        const normFilterSubject = (targetSubject && targetSubject !== 'ALL') ? normalizeSubjectName(targetSubject) : null;
 
         let sql = `
             SELECT 
@@ -1533,25 +1658,28 @@ router.get('/results', async (req, res, next) => {
                 es.status,
                 es.is_locked,
                 es.score,
+                es.question_order,
                 COALESCE(es.duration_minutes, 45) AS duration_minutes
             FROM exam_sessions es
             JOIN students s ON es.student_id = s.id
-            WHERE 1=1
+            WHERE LOWER(TRIM(COALESCE(NULLIF(TRIM(es.session), ''), '2026/2027'))) = LOWER(TRIM(?))
+              AND LOWER(TRIM(COALESCE(NULLIF(TRIM(es.term), ''), '1st Term'))) = LOWER(TRIM(?))
         `;
-        const params = [];
+        const params = [academicSession, academicTerm];
         if (targetClass && targetClass !== 'ALL') {
             sql += ` AND (LOWER(s.class) = LOWER(?) OR LOWER(s.class) LIKE LOWER(?))`;
             params.push(targetClass.trim(), `${targetClass.trim()} %`);
         }
-        if (targetSubject && targetSubject !== 'ALL') {
-            sql += ` AND (LOWER(COALESCE(es.subject, s.assigned_subject)) = LOWER(?) OR LOWER(s.assigned_subject) LIKE LOWER(?))`;
-            params.push(targetSubject.trim(), `%${targetSubject.trim()}%`);
+        if (normFilterSubject) {
+            sql += ` AND (es.subject IS NOT NULL OR es.score IS NOT NULL OR LOWER(es.status) = 'submitted')
+                     AND (LOWER(COALESCE(es.subject, s.assigned_subject)) = LOWER(?) OR LOWER(COALESCE(es.subject, s.assigned_subject)) = LOWER(?) OR (es.subject IS NULL AND LOWER(s.assigned_subject) LIKE LOWER(?)))`;
+            params.push(normFilterSubject, targetSubject.trim(), `%${normFilterSubject}%`);
         }
         if (normSlot) {
-            sql += ` AND (LOWER(es.assessment_slot) = LOWER(?) OR (LOWER(es.assessment_slot) = 'examination' AND ? = 'terminal_exam') OR (LOWER(es.assessment_slot) = 'custom_assessment' AND ? = 'custom_exam'))`;
-            params.push(normSlot, normSlot, normSlot);
+            sql += ` AND (LOWER(es.assessment_slot) = LOWER(?) OR (LOWER(es.assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(es.assessment_slot) = 'custom_exam' AND ? = 'custom_assessment') OR (LOWER(es.assessment_slot) = 'examination' AND ? = 'terminal_exam') OR (LOWER(es.assessment_slot) = 'custom_assessment' AND ? = 'custom_exam'))`;
+            params.push(normSlot, normSlot, normSlot, normSlot, normSlot);
         }
-        sql += ` ORDER BY es.id DESC`;
+        sql += ` ORDER BY (CASE WHEN LOWER(es.status) = 'submitted' THEN 0 WHEN es.subject IS NOT NULL THEN 1 ELSE 2 END) ASC, es.id DESC`;
 
         // Fetch complete student roster with latest session scores mapped
         let studentRosterSql = `SELECT id, reg_number, surname, first_name, class, assigned_subject FROM students WHERE 1=1`;
@@ -1574,23 +1702,64 @@ router.get('/results', async (req, res, next) => {
             dbAll(metaSql)
         ]);
 
+        // Also query student_exam_sessions filtered strictly by termCtx as a resilient backup for exam_sessions
+        const sesMap = new Map();
+        const studentIds = allStudents.map(s => s.id);
+        if (studentIds.length > 0) {
+            const idPh = studentIds.map(() => '?').join(',');
+            const sesWhereSlot = normSlot
+                ? ` AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment') OR (LOWER(assessment_slot) = 'examination' AND ? = 'terminal_exam') OR (LOWER(assessment_slot) = 'custom_assessment' AND ? = 'custom_exam'))`
+                : '';
+            const sesWhereSub = normFilterSubject
+                ? ` AND (LOWER(subject_name) = LOWER(?) OR LOWER(subject_name) = LOWER(?))`
+                : '';
+            const sesParams = [
+                ...studentIds,
+                ...(normFilterSubject ? [normFilterSubject, targetSubject.trim()] : []),
+                ...(normSlot ? [normSlot, normSlot, normSlot, normSlot, normSlot] : [])
+            ];
+            const rawSesRows = await dbAll(
+                `SELECT *, subject_name AS subject, started_at AS login_time, delivered_questions_json AS question_order
+                 FROM student_exam_sessions
+                 WHERE student_id IN (${idPh})${sesWhereSub}${sesWhereSlot}
+                 ORDER BY (CASE WHEN status = 'SUBMITTED' THEN 0 WHEN status = 'EXPIRED' THEN 1 ELSE 2 END) ASC, session_id DESC`,
+                sesParams
+            );
+            const termMatchedSes = await filterStudentExamSessionsByTerm(dbAll, rawSesRows || [], termCtx);
+            for (const row of termMatchedSes) {
+                if (!sesMap.has(row.student_id)) {
+                    sesMap.set(row.student_id, {
+                        ...row,
+                        status: String(row.status || '').toLowerCase() === 'submitted' ? 'submitted' : (String(row.status || '').toLowerCase() === 'in_progress' ? 'active' : String(row.status || '').toLowerCase()),
+                        is_locked: String(row.status || '').toUpperCase() === 'SUBMITTED' ? 1 : 0
+                    });
+                }
+            }
+        }
+
         const allClasses = metaRows.filter(r => r.type === 'class').map(r => r.val).sort();
         const allSubjects = metaRows.filter(r => r.type === 'subject').map(r => r.val).sort();
 
-        // Map student ID to latest session matching subject and slot
+        // Map student ID to latest term-isolated session matching subject and slot
         const latestSessionMap = new Map();
         results.forEach(resRow => {
             if (!latestSessionMap.has(resRow.student_id)) {
                 latestSessionMap.set(resRow.student_id, resRow);
             }
         });
+        for (const [sid, sesRow] of sesMap.entries()) {
+            const existing = latestSessionMap.get(sid);
+            if (!existing || (sesRow.status === 'submitted' && existing.status !== 'submitted')) {
+                latestSessionMap.set(sid, sesRow);
+            }
+        }
 
         const obtainableCache = new Map();
         let defaultObtainable = 10;
         if (targetSubject && targetSubject !== 'ALL') {
             const normSub = normalizeSubjectName(targetSubject);
-            defaultObtainable = await getObtainableScore(targetClass, normSub, null, normSlot);
-            const defaultKey = `${(targetClass || '').trim().toLowerCase()}|${normSub.toLowerCase()}|${normSlot || ''}`;
+            defaultObtainable = await getObtainableScore(targetClass, normSub, null, normSlot, academicSession, academicTerm);
+            const defaultKey = `${academicSession.toLowerCase()}|${academicTerm.toLowerCase()}|${(targetClass || '').trim().toLowerCase()}|${normSub.toLowerCase()}|${normSlot || ''}`;
             obtainableCache.set(defaultKey, Promise.resolve(defaultObtainable));
         }
 
@@ -1602,12 +1771,29 @@ router.get('/results', async (req, res, next) => {
             
             let obtainable = defaultObtainable;
             if (sess && sess.question_order) {
-                obtainable = await getCachedObtainableScore(obtainableCache, s.class, normSub, sess.question_order, studentSlot);
+                obtainable = await getCachedObtainableScore(obtainableCache, s.class, normSub, sess.question_order, studentSlot, academicSession, academicTerm);
             } else if (!targetSubject || targetSubject === 'ALL') {
-                obtainable = await getCachedObtainableScore(obtainableCache, s.class, normSub, null, studentSlot);
+                obtainable = await getCachedObtainableScore(obtainableCache, s.class, normSub, null, studentSlot, academicSession, academicTerm);
             }
 
             const isSubm = sess ? (sess.status === 'submitted' || sess.is_locked === 1) : false;
+            const dbScore = sess ? sess.score : null;
+            const dbStatus = isSubm ? 'submitted' : (sess ? sess.status : 'not_taken');
+            const dbSubmittedAt = isSubm ? sess.login_time : null;
+
+            const enriched = examRetakeService.enrichBroadsheetRow({
+                session: academicSession,
+                term: academicTerm,
+                className: s.class,
+                subject: normSub,
+                assessmentSlot: studentSlot || normSlot,
+                regNumber: s.reg_number,
+                dbScore,
+                dbObtainable: obtainable,
+                dbStatus,
+                dbSubmittedAt
+            });
+
             return {
                 id: s.id,
                 student_id: s.id,
@@ -1622,14 +1808,27 @@ router.get('/results', async (req, res, next) => {
                 class_tier: s.class,
                 assigned_subject: s.assigned_subject,
                 subject: normSub,
-                assessment_slot: sess ? (sess.assessment_slot || 'welcome_test') : (normSlot || 'welcome_test'),
-                status: isSubm ? 'submitted' : (sess ? sess.status : 'not_taken'),
-                score: sess ? sess.score : null,
-                obtainable_score: obtainable,
+                assessment_slot: sess ? (sess.assessment_slot || normSlot || 'welcome_test') : (normSlot || null),
+                status: enriched.retakeInProgress ? 'retake_in_progress' : enriched.status,
+                score: enriched.officialScore,
+                raw_score: enriched.officialScore,
+                obtainable_score: enriched.officialTotal,
                 session_id: sess ? sess.session_id : null,
                 duration_minutes: sess ? sess.duration_minutes : 45,
                 login_time: sess ? sess.login_time : null,
-                submitted_at: isSubm ? sess.login_time : null
+                submitted_at: dbSubmittedAt,
+                sittings: enriched.sittings,
+                retakeAllowed: enriched.retakeAllowed,
+                retakeInProgress: enriched.retakeInProgress,
+                hasRetake: enriched.hasRetake,
+                retakeCount: enriched.retakeCount,
+                activePolicy: enriched.activePolicy,
+                scopePolicy: enriched.scopePolicy,
+                officialScore: enriched.officialScore,
+                officialTotal: enriched.officialTotal,
+                officialPercentage: enriched.officialPercentage,
+                firstSittingScore: enriched.firstSittingScore,
+                selectedSittingNumber: enriched.selectedSittingNumber
             };
         }));
 
@@ -1638,7 +1837,14 @@ router.get('/results', async (req, res, next) => {
             questionCount = defaultObtainable;
         }
 
-        const hasScores = studentRosterWithScores.some(r => r.status === 'submitted' || r.score !== null);
+        const hasScores = studentRosterWithScores.some(r => r.status === 'submitted' || r.status === 'retake_in_progress' || r.score !== null);
+        const scopePolicyInfo = examRetakeService.getScopePolicy({
+            session: academicSession,
+            term: academicTerm,
+            className: targetClass || 'ALL',
+            subject: targetSubject || 'ALL',
+            assessmentSlot: normSlot || 'welcome_test'
+        });
 
         return res.status(200).json({
             success: true,
@@ -1650,6 +1856,9 @@ router.get('/results', async (req, res, next) => {
             hasScores: hasScores,
             question_count: questionCount,
             has_questions: questionCount > 0,
+            scopePolicy: scopePolicyInfo.policy,
+            session: academicSession,
+            term: academicTerm,
             filter: {
                 class: targetClass,
                 subject: targetSubject,
@@ -1669,6 +1878,271 @@ router.get('/live-results', (req, res, next) => {
 });
 
 // --------------------------------------------------------------------------
+// 4b. ZERO-DB PER-STUDENT RETAKE / 2ND SITTING ENDPOINTS (backend/data/exam_retakes.json)
+// --------------------------------------------------------------------------
+router.post('/results/retake/grant', async (req, res, next) => {
+    try {
+        const body = req.body || {};
+        const rawReg = body.reg_number || body.regNumber || body.regNo || body.registration_no || '';
+        const rawStudentId = body.student_id || body.studentId || null;
+        const rawSubject = body.subject || body.subject_name || '';
+        const rawSlot = body.assessment_slot || body.assessmentSlot || body.slot || body.slot_name || '';
+        const reason = body.reason || '';
+        const grantedBy = body.granted_by || body.grantedBy || 'ADMIN';
+
+        if ((!rawReg && !rawStudentId) || !rawSubject) {
+            return res.status(400).json({
+                success: false,
+                message: 'Candidate reg_number (or student_id) and subject are required to grant a retake.'
+            });
+        }
+
+        const normSlot = examRetakeService.normalizeSlot(rawSlot, true);
+        if (!normSlot) {
+            return res.status(400).json({
+                success: false,
+                message: 'A specific assessment slot (Welcome Test, Mid-Term CA, Examination, or Custom Assessment) is required.'
+            });
+        }
+
+        // Read-only SQLite lookup of candidate identity & active term
+        const studentRow = rawStudentId
+            ? await dbGet(`SELECT id, COALESCE(registration_no, reg_number) AS reg_number, class FROM students WHERE id = ?`, [rawStudentId])
+            : await dbGet(`SELECT id, COALESCE(registration_no, reg_number) AS reg_number, class FROM students WHERE UPPER(TRIM(COALESCE(registration_no, reg_number))) = UPPER(TRIM(?)) OR UPPER(TRIM(reg_number)) = UPPER(TRIM(?))`, [String(rawReg).trim(), String(rawReg).trim()]);
+
+        const grantTermCtx = await resolveTermContext(dbGet, {
+            session: body.session,
+            term: body.term,
+            termId: body.term_id || body.termId
+        });
+
+        const session = grantTermCtx.session;
+        const term = grantTermCtx.term;
+        const regNumber = String(studentRow?.reg_number || rawReg).trim().toUpperCase();
+        const studentId = studentRow?.id || (rawStudentId ? parseInt(rawStudentId, 10) : null);
+        const className = String(body.class || body.className || studentRow?.class || '').trim();
+        const normSubject = normalizeSubjectName(String(rawSubject).trim());
+
+        // Read-only SQLite lookup of 1st sitting snapshot scoped STRICTLY to this session & term
+        let firstSitting = null;
+        if (studentId) {
+            const dbEs = await dbGet(
+                `SELECT id AS session_id, score, question_order, login_time, assessment_slot
+                 FROM exam_sessions
+                 WHERE student_id = ? AND LOWER(TRIM(subject)) = LOWER(TRIM(?))
+                   AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                   AND (status = 'submitted' OR is_locked = 1 OR score IS NOT NULL)
+                 ORDER BY id DESC LIMIT 1`,
+                [studentId, normSubject, normSlot, normSlot, normSlot, session, term]
+            );
+            const rawSesList = await dbAll(
+                `SELECT *
+                 FROM student_exam_sessions
+                 WHERE student_id = ? AND LOWER(TRIM(subject_name)) = LOWER(TRIM(?))
+                   AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))
+                   AND (status = 'SUBMITTED' OR score IS NOT NULL)
+                 ORDER BY session_id DESC`,
+                [studentId, normSubject, normSlot, normSlot, normSlot]
+            );
+            const termMatchedSesList = await filterStudentExamSessionsByTerm(dbAll, rawSesList || [], grantTermCtx);
+            const dbSes = termMatchedSesList[0] || null;
+
+            const dbScore = dbEs?.score ?? dbSes?.score ?? (body.score !== undefined && body.score !== null ? Number(body.score) : null);
+            const qOrder = dbEs?.question_order || dbSes?.delivered_questions_json || null;
+            let qIds = [];
+            if (qOrder) {
+                try {
+                    const parsed = typeof qOrder === 'string' ? JSON.parse(qOrder) : qOrder;
+                    if (Array.isArray(parsed)) {
+                        qIds = parsed.map(x => (typeof x === 'object' && x !== null ? x.id : x)).map(n => parseInt(n, 10)).filter(n => !isNaN(n));
+                    }
+                } catch (_) {}
+            }
+            let weightedObtainable = null;
+            let qCountFromOrder = qIds.length > 0 ? qIds.length : null;
+            if (qIds.length > 0) {
+                const ph = qIds.map(() => '?').join(',');
+                const markRow = await dbGet(`SELECT SUM(COALESCE(marks, 1)) AS total_marks FROM questions WHERE id IN (${ph})`, qIds);
+                if (markRow && Number(markRow.total_marks) > 0) {
+                    weightedObtainable = Number(markRow.total_marks);
+                }
+            }
+            const fallbackObtainable = await getObtainableScore(className, normSubject, qOrder, normSlot, session, term);
+            const totalQ = qCountFromOrder || Number(body.total_questions || fallbackObtainable || 10);
+            const obtainable = weightedObtainable || Number(body.obtainable_score || body.total_questions || fallbackObtainable || 10);
+
+            if (dbScore !== null && dbScore !== undefined) {
+                firstSitting = {
+                    score: Number(dbScore),
+                    totalQuestions: totalQ,
+                    obtainableMarks: obtainable,
+                    submittedAt: body.submitted_at || dbEs?.login_time || dbSes?.started_at || new Date().toISOString(),
+                    sessionId: dbEs?.session_id || dbSes?.session_id || null
+                };
+            }
+        } else if (body.score !== undefined && body.score !== null) {
+            const obtainable = Number(body.obtainable_score || body.total_questions || 10);
+            firstSitting = {
+                score: Number(body.score),
+                totalQuestions: obtainable,
+                obtainableMarks: obtainable,
+                submittedAt: body.submitted_at || new Date().toISOString(),
+                sessionId: null
+            };
+        }
+
+        const existingRec = examRetakeService.getRecord({ session, term, subject: normSubject, assessmentSlot: normSlot, regNumber });
+        if (!firstSitting && (!existingRec || !existingRec.sittings || existingRec.sittings.length === 0)) {
+            return res.status(400).json({
+                success: false,
+                message: `Candidate ${regNumber} has not submitted a 1st sitting for ${normSubject} yet.`
+            });
+        }
+
+        const { record, alreadyPending } = examRetakeService.grantRetake({
+            session,
+            term,
+            className,
+            subject: normSubject,
+            assessmentSlot: normSlot,
+            regNumber,
+            studentId,
+            firstSitting,
+            grantedBy,
+            reason
+        });
+
+        const enriched = examRetakeService.enrichBroadsheetRow({
+            session,
+            term,
+            className,
+            subject: normSubject,
+            assessmentSlot: normSlot,
+            regNumber,
+            dbScore: firstSitting?.score ?? null,
+            dbObtainable: firstSitting?.obtainableMarks ?? 10,
+            dbStatus: 'submitted',
+            dbSubmittedAt: firstSitting?.submittedAt || null
+        });
+
+        return res.status(200).json({
+            success: true,
+            alreadyPending,
+            message: alreadyPending
+                ? `Retake permission is already active for ${regNumber} (${normSubject}).`
+                : `2nd Sitting / Retake granted for ${regNumber} (${normSubject}).`,
+            record,
+            enriched
+        });
+    } catch (error) {
+        console.error('❌ [Grant Retake Error]:', error);
+        return res.status(400).json({ success: false, message: error.message || 'Failed to grant retake.' });
+    }
+});
+
+router.post('/results/retake/revoke', async (req, res, next) => {
+    try {
+        const body = req.body || {};
+        const rawReg = body.reg_number || body.regNumber || body.regNo || body.registration_no || '';
+        const rawStudentId = body.student_id || body.studentId || null;
+        const rawSubject = body.subject || body.subject_name || '';
+        const rawSlot = body.assessment_slot || body.assessmentSlot || body.slot || body.slot_name || '';
+
+        if ((!rawReg && !rawStudentId) || !rawSubject) {
+            return res.status(400).json({ success: false, message: 'Candidate reg_number and subject are required.' });
+        }
+
+        const normSlot = examRetakeService.normalizeSlot(rawSlot, true);
+        if (!normSlot) {
+            return res.status(400).json({ success: false, message: 'A specific assessment slot is required.' });
+        }
+
+        let regNumber = String(rawReg).trim().toUpperCase();
+        if (!regNumber && rawStudentId) {
+            const studentRow = await dbGet(`SELECT COALESCE(registration_no, reg_number) AS reg_number FROM students WHERE id = ?`, [rawStudentId]);
+            if (studentRow?.reg_number) regNumber = String(studentRow.reg_number).trim().toUpperCase();
+        }
+
+        const activeTermRow = (!body.session || !body.term)
+            ? await dbGet(`SELECT name, session FROM academic_terms WHERE is_current = 1 ORDER BY id DESC LIMIT 1`)
+            : null;
+
+        const session = String(body.session || activeTermRow?.session || '2026/2027').trim();
+        const term = String(body.term || activeTermRow?.name || '1st Term').trim();
+        const normSubject = normalizeSubjectName(String(rawSubject).trim());
+
+        const record = examRetakeService.revokeRetake({
+            session,
+            term,
+            subject: normSubject,
+            assessmentSlot: normSlot,
+            regNumber
+        });
+
+        return res.status(200).json({
+            success: true,
+            message: record
+                ? `Retake permission revoked for ${regNumber} (${normSubject}).`
+                : `No active retake grant found for ${regNumber}.`,
+            record
+        });
+    } catch (error) {
+        console.error('❌ [Revoke Retake Error]:', error);
+        return res.status(400).json({ success: false, message: error.message || 'Failed to revoke retake.' });
+    }
+});
+
+router.post('/results/retake/policy', async (req, res, next) => {
+    try {
+        const body = req.body || {};
+        const rawSubject = body.subject || body.subject_name || '';
+        const rawSlot = body.assessment_slot || body.assessmentSlot || body.slot || body.slot_name || '';
+        const rawClass = body.class || body.className || 'ALL';
+        const rawReg = body.reg_number || body.regNumber || null;
+        const policy = body.policy || body.activePolicy;
+
+        if (!rawSubject || !policy) {
+            return res.status(400).json({ success: false, message: 'subject and policy ("best", "latest", or "first") are required.' });
+        }
+
+        const normSlot = examRetakeService.normalizeSlot(rawSlot, true);
+        if (!normSlot) {
+            return res.status(400).json({ success: false, message: 'A specific assessment slot is required to set the official score policy.' });
+        }
+
+        const activeTermRow = (!body.session || !body.term)
+            ? await dbGet(`SELECT name, session FROM academic_terms WHERE is_current = 1 ORDER BY id DESC LIMIT 1`)
+            : null;
+
+        const session = String(body.session || activeTermRow?.session || '2026/2027').trim();
+        const term = String(body.term || activeTermRow?.name || '1st Term').trim();
+        const normSubject = normalizeSubjectName(String(rawSubject).trim());
+
+        const result = examRetakeService.setPolicy({
+            session,
+            term,
+            className: rawClass,
+            subject: normSubject,
+            assessmentSlot: normSlot,
+            regNumber: rawReg,
+            policy,
+            updatedBy: body.updated_by || body.updatedBy || 'ADMIN'
+        });
+
+        return res.status(200).json({
+            success: true,
+            policy: result.policy,
+            message: `Official score policy updated to "${result.policy.toUpperCase()}" for ${rawReg ? rawReg : `${rawClass} - ${normSubject}`}.`
+        });
+    } catch (error) {
+        console.error('❌ [Set Retake Policy Error]:', error);
+        return res.status(400).json({ success: false, message: error.message || 'Failed to update retake policy.' });
+    }
+});
+
+// --------------------------------------------------------------------------
 // 5. GET /api/admin/reports/export (and aliases /export-excel, /export-csv)
 // --------------------------------------------------------------------------
 // GET /api/admin/reports/check-availability
@@ -1676,8 +2150,15 @@ router.get('/live-results', (req, res, next) => {
 // --------------------------------------------------------------------------
 router.get('/reports/check-availability', async (req, res, next) => {
     try {
-        const { class_id, class: classParam, subject_id, subject: subjectParam, assessment_slot: slotParam } = req.query;
+        const { class_id, class: classParam, subject_id, subject: subjectParam, assessment_slot: slotParam, session: sessionParam, term: termParam, academic_term_id, term_id } = req.query;
         const targetAssessmentSlot = normalizeSlotName(slotParam);
+        const termCtx = await resolveTermContext(dbGet, {
+            session: sessionParam,
+            term: termParam,
+            termId: academic_term_id || term_id
+        });
+        const effectiveSession = termCtx.session;
+        const effectiveTerm = termCtx.term;
 
         let targetClass = null;
         if (class_id && class_id !== 'ALL') {
@@ -1719,8 +2200,13 @@ router.get('/reports/check-availability', async (req, res, next) => {
 
         if (targetAssessmentSlot) {
             const qCountRow = await dbGet(
-                `SELECT COUNT(*) AS cnt FROM questions WHERE LOWER(subject) = LOWER(?) AND (LOWER(class) = LOWER(?) OR LOWER(?) LIKE LOWER(class) || '%' OR LOWER(class) LIKE LOWER(?) || '%' OR class IS NULL) AND assessment_slot = ?`,
-                [normSubject, targetClass, targetClass, targetClass, targetAssessmentSlot]
+                `SELECT COUNT(*) AS cnt FROM questions
+                 WHERE LOWER(subject) = LOWER(?)
+                   AND (LOWER(class) = LOWER(?) OR LOWER(?) LIKE LOWER(class) || '%' OR LOWER(class) LIKE LOWER(?) || '%' OR class IS NULL)
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                   AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))`,
+                [normSubject, targetClass, targetClass, targetClass, effectiveSession, effectiveTerm, targetAssessmentSlot, targetAssessmentSlot, targetAssessmentSlot]
             );
             if (!qCountRow || qCountRow.cnt === 0) {
                 return res.status(200).json({
@@ -1728,33 +2214,58 @@ router.get('/reports/check-availability', async (req, res, next) => {
                     has_results: false,
                     submissions_count: 0,
                     class_name: targetClass,
-                    subject_name: normSubject
+                    subject_name: normSubject,
+                    session: effectiveSession,
+                    term: effectiveTerm
                 });
             }
         }
 
-        const countRow = await dbGet(`
-            SELECT COUNT(DISTINCT s.id) AS count
-            FROM students s
-            LEFT JOIN exam_sessions es ON s.id = es.student_id AND LOWER(es.subject) = LOWER(?)
-                AND (? IS NULL OR es.assessment_slot = ?)
-            LEFT JOIN student_exam_sessions ses ON s.id = ses.student_id AND LOWER(ses.subject_name) = LOWER(?)
-                AND (? IS NULL OR ses.assessment_slot = ?)
-            WHERE (LOWER(s.class) = LOWER(?) OR LOWER(s.class) LIKE LOWER(?) || '%' OR s.class_id = ?)
-              AND (
-                LOWER(es.status) = 'submitted' OR es.score IS NOT NULL
-                OR LOWER(ses.status) = 'submitted' OR ses.score IS NOT NULL
-              )
-        `, [normSubject.toLowerCase(), targetAssessmentSlot, targetAssessmentSlot, normSubject.toLowerCase(), targetAssessmentSlot, targetAssessmentSlot, targetClass.toLowerCase(), targetClass.toLowerCase(), parseInt(class_id, 10) || -1]);
+        const classStudents = await dbAll(
+            `SELECT id FROM students WHERE (LOWER(class) = LOWER(?) OR LOWER(class) LIKE LOWER(?) || '%' OR class_id = ?)`,
+            [targetClass.toLowerCase(), targetClass.toLowerCase(), parseInt(class_id, 10) || -1]
+        );
+        let submissionsCount = 0;
+        if (classStudents.length > 0) {
+            const studentIds = classStudents.map(s => s.id);
+            const idPh = studentIds.map(() => '?').join(',');
+            const slotFilterSql = targetAssessmentSlot
+                ? ` AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))`
+                : '';
+            const slotParams = targetAssessmentSlot ? [targetAssessmentSlot, targetAssessmentSlot, targetAssessmentSlot] : [];
 
-        const submissionsCount = countRow ? countRow.count : 0;
+            const [esSubmitted, rawSesSubmitted] = await Promise.all([
+                dbAll(
+                    `SELECT DISTINCT student_id FROM exam_sessions
+                     WHERE student_id IN (${idPh}) AND LOWER(subject) = LOWER(?)${slotFilterSql}
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                       AND (LOWER(status) = 'submitted' OR score IS NOT NULL)`,
+                    [...studentIds, normSubject.toLowerCase(), ...slotParams, effectiveSession, effectiveTerm]
+                ),
+                dbAll(
+                    `SELECT * FROM student_exam_sessions
+                     WHERE student_id IN (${idPh}) AND LOWER(subject_name) = LOWER(?)${slotFilterSql}
+                       AND (LOWER(status) = 'submitted' OR score IS NOT NULL)`,
+                    [...studentIds, normSubject.toLowerCase(), ...slotParams]
+                )
+            ]);
+            const termMatchedSes = await filterStudentExamSessionsByTerm(dbAll, rawSesSubmitted || [], termCtx);
+            const submittedIds = new Set([
+                ...(esSubmitted || []).map(r => r.student_id),
+                ...termMatchedSes.map(r => r.student_id)
+            ]);
+            submissionsCount = submittedIds.size;
+        }
 
         return res.status(200).json({
             success: true,
             has_results: submissionsCount > 0,
             submissions_count: submissionsCount,
             class_name: targetClass,
-            subject_name: normSubject
+            subject_name: normSubject,
+            session: effectiveSession,
+            term: effectiveTerm
         });
     } catch (error) {
         console.error('❌ [Check Availability Error]:', error);
@@ -1767,8 +2278,15 @@ router.get('/reports/check-availability', async (req, res, next) => {
 // --------------------------------------------------------------------------
 const handleExportReport = async (req, res, next) => {
     try {
-        const { class_id, class: classParam, subject_id, subject: subjectParam, format: formatParam, assessment_slot: slotParam } = req.query;
+        const { class_id, class: classParam, subject_id, subject: subjectParam, format: formatParam, assessment_slot: slotParam, session: sessionParam, term: termParam, academic_term_id, term_id } = req.query;
         const targetAssessmentSlot = normalizeSlotName(slotParam);
+        const termCtx = await resolveTermContext(dbGet, {
+            session: sessionParam,
+            term: termParam,
+            termId: academic_term_id || term_id
+        });
+        const effectiveSession = termCtx.session;
+        const effectiveTerm = termCtx.term;
 
         // Resolve Class Name
         let targetClass = null;
@@ -1810,68 +2328,121 @@ const handleExportReport = async (req, res, next) => {
 
         if (targetAssessmentSlot) {
             const qCountRow = await dbGet(
-                `SELECT COUNT(*) AS cnt FROM questions WHERE LOWER(subject) = LOWER(?) AND (LOWER(class) = LOWER(?) OR LOWER(?) LIKE LOWER(class) || '%' OR LOWER(class) LIKE LOWER(?) || '%' OR class IS NULL) AND assessment_slot = ?`,
-                [subjectNameLabel, classNameLabel, classNameLabel, classNameLabel, targetAssessmentSlot]
+                `SELECT COUNT(*) AS cnt FROM questions
+                 WHERE LOWER(subject) = LOWER(?)
+                   AND (LOWER(class) = LOWER(?) OR LOWER(?) LIKE LOWER(class) || '%' OR LOWER(class) LIKE LOWER(?) || '%' OR class IS NULL)
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                   AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                   AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))`,
+                [subjectNameLabel, classNameLabel, classNameLabel, classNameLabel, effectiveSession, effectiveTerm, targetAssessmentSlot, targetAssessmentSlot, targetAssessmentSlot]
             );
             if (!qCountRow || qCountRow.cnt === 0) {
                 return res.status(400).json({
                     success: false,
-                    message: `No examination questions or results available yet for ${classNameLabel} - ${subjectNameLabel} (${targetAssessmentSlot}).`
+                    message: `No examination questions or results available yet for ${classNameLabel} - ${subjectNameLabel} (${targetAssessmentSlot}) in ${effectiveTerm}.`
                 });
             }
         }
 
-        // Strict Validation: Check Result Submissions Availability using unified join
-        const countRow = await dbGet(`
-            SELECT COUNT(DISTINCT s.id) AS count
-            FROM students s
-            LEFT JOIN exam_sessions es ON s.id = es.student_id AND LOWER(es.subject) = LOWER(?)
-                AND (? IS NULL OR es.assessment_slot = ?)
-            LEFT JOIN student_exam_sessions ses ON s.id = ses.student_id AND LOWER(ses.subject_name) = LOWER(?)
-                AND (? IS NULL OR ses.assessment_slot = ?)
-            WHERE (LOWER(s.class) = LOWER(?) OR LOWER(s.class) LIKE LOWER(?) || '%' OR s.class_id = ?)
-              AND (
-                LOWER(es.status) = 'submitted' OR es.score IS NOT NULL
-                OR LOWER(ses.status) = 'submitted' OR ses.score IS NOT NULL
-              )
-        `, [subjectNameLabel.toLowerCase(), targetAssessmentSlot, targetAssessmentSlot, subjectNameLabel.toLowerCase(), targetAssessmentSlot, targetAssessmentSlot, classNameLabel.toLowerCase(), classNameLabel.toLowerCase(), parseInt(class_id, 10) || -1]);
+        const classRoster = await dbAll(
+            `SELECT id AS student_id, COALESCE(registration_no, reg_number) AS reg_number, surname, first_name, class, assigned_subject
+             FROM students
+             WHERE (LOWER(class) = LOWER(?) OR LOWER(class) LIKE LOWER(?) || '%' OR class_id = ?)
+             ORDER BY class ASC, UPPER(surname) ASC, UPPER(first_name) ASC`,
+            [classNameLabel.toLowerCase(), classNameLabel.toLowerCase(), parseInt(class_id, 10) || -1]
+        );
 
-        const submissionsCount = countRow ? countRow.count : 0;
+        const esMap = new Map();
+        const sesMap = new Map();
+        let submissionsCount = 0;
+
+        if (classRoster.length > 0) {
+            const studentIds = classRoster.map(s => s.student_id);
+            const idPh = studentIds.map(() => '?').join(',');
+            const slotFilterSql = targetAssessmentSlot
+                ? ` AND (LOWER(assessment_slot) = LOWER(?) OR (LOWER(assessment_slot) = 'terminal_exam' AND ? = 'examination') OR (LOWER(assessment_slot) = 'custom_exam' AND ? = 'custom_assessment'))`
+                : '';
+            const slotParams = targetAssessmentSlot ? [targetAssessmentSlot, targetAssessmentSlot, targetAssessmentSlot] : [];
+
+            const [esRows, rawSesRows] = await Promise.all([
+                dbAll(
+                    `SELECT id AS session_id, student_id, score, status, assessment_slot, question_order, login_time
+                     FROM exam_sessions
+                     WHERE student_id IN (${idPh})
+                       AND LOWER(subject) = LOWER(?)
+                       ${slotFilterSql}
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(session), ''), '2026/2027'))) = LOWER(TRIM(?))
+                       AND LOWER(TRIM(COALESCE(NULLIF(TRIM(term), ''), '1st Term'))) = LOWER(TRIM(?))
+                     ORDER BY (CASE WHEN LOWER(status) = 'submitted' THEN 0 WHEN LOWER(status) = 'expired' THEN 1 ELSE 2 END) ASC, id DESC`,
+                    [...studentIds, subjectNameLabel, ...slotParams, effectiveSession, effectiveTerm]
+                ),
+                dbAll(
+                    `SELECT *
+                     FROM student_exam_sessions
+                     WHERE student_id IN (${idPh})
+                       AND LOWER(subject_name) = LOWER(?)
+                       ${slotFilterSql}
+                     ORDER BY (CASE WHEN status = 'SUBMITTED' THEN 0 WHEN status = 'EXPIRED' THEN 1 ELSE 2 END) ASC, session_id DESC`,
+                    [...studentIds, subjectNameLabel, ...slotParams]
+                )
+            ]);
+
+            for (const r of (esRows || [])) {
+                if (!esMap.has(r.student_id)) esMap.set(r.student_id, r);
+            }
+            const termMatchedSes = await filterStudentExamSessionsByTerm(dbAll, rawSesRows || [], termCtx);
+            for (const r of termMatchedSes) {
+                if (!sesMap.has(r.student_id)) sesMap.set(r.student_id, r);
+            }
+
+            const submittedSet = new Set();
+            for (const s of classRoster) {
+                const es = esMap.get(s.student_id);
+                const ses = sesMap.get(s.student_id);
+                if (
+                    (es && (String(es.status).toLowerCase() === 'submitted' || es.score !== null)) ||
+                    (ses && (String(ses.status).toUpperCase() === 'SUBMITTED' || ses.score !== null))
+                ) {
+                    submittedSet.add(s.student_id);
+                }
+            }
+            submissionsCount = submittedSet.size;
+        }
+
         if (submissionsCount === 0) {
             return res.status(400).json({
                 success: false,
-                message: `No examination results available yet for ${classNameLabel} - ${subjectNameLabel}.`
+                message: `No examination results available yet for ${classNameLabel} - ${subjectNameLabel} (${effectiveSession} • ${effectiveTerm}).`
             });
         }
 
-        // Unified query over both exam_sessions and student_exam_sessions
-        let sql = `
-            SELECT 
-                s.id AS student_id,
-                COALESCE(s.registration_no, s.reg_number) AS reg_number,
-                s.surname,
-                s.first_name,
-                s.class,
-                s.assigned_subject,
-                COALESCE(es.id, ses.session_id) AS session_id,
-                COALESCE(es.score, ses.score) AS score,
-                COALESCE(es.status, ses.status) AS raw_status,
-                COALESCE(es.question_order, ses.delivered_questions_json) AS question_order,
-                COALESCE(es.login_time, ses.started_at) AS login_time
-            FROM students s
-            LEFT JOIN exam_sessions es ON s.id = es.student_id AND LOWER(es.subject) = LOWER(?)
-                AND (? IS NULL OR es.assessment_slot = ?)
-            LEFT JOIN student_exam_sessions ses ON s.id = ses.student_id AND LOWER(ses.subject_name) = LOWER(?)
-                AND (? IS NULL OR ses.assessment_slot = ?)
-            WHERE (LOWER(s.class) = LOWER(?) OR s.class_id = ?)
-            ORDER BY s.class ASC, UPPER(s.surname) ASC, UPPER(s.first_name) ASC
-        `;
+        const rows = classRoster.map(s => {
+            const es = esMap.get(s.student_id);
+            const ses = sesMap.get(s.student_id);
+            const esSubmitted = es && (String(es.status).toLowerCase() === 'submitted' || es.score !== null);
+            const sesSubmitted = ses && (String(ses.status).toUpperCase() === 'SUBMITTED' || ses.score !== null);
+            const primary = (sesSubmitted && !esSubmitted) ? ses : (es || ses || null);
 
-        const rows = await dbAll(sql, [subjectNameLabel, targetAssessmentSlot, targetAssessmentSlot, subjectNameLabel, targetAssessmentSlot, targetAssessmentSlot, classNameLabel.toLowerCase(), parseInt(class_id, 10) || -1]);
-        const defaultObtainable = await getObtainableScore(classNameLabel, subjectNameLabel, null, targetAssessmentSlot);
+            return {
+                student_id: s.student_id,
+                reg_number: s.reg_number,
+                surname: s.surname,
+                first_name: s.first_name,
+                class: s.class,
+                assigned_subject: s.assigned_subject,
+                session_id: primary ? primary.session_id : null,
+                score: es?.score ?? ses?.score ?? null,
+                raw_status: (esSubmitted || sesSubmitted) ? 'submitted' : (primary?.status || null),
+                assessment_slot: es?.assessment_slot || ses?.assessment_slot || targetAssessmentSlot || null,
+                question_order: es?.question_order || ses?.delivered_questions_json || null,
+                login_time: es?.login_time || ses?.started_at || null
+            };
+        });
+
+        const defaultObtainable = await getObtainableScore(classNameLabel, subjectNameLabel, null, targetAssessmentSlot, effectiveSession, effectiveTerm);
 
         const obtainableCache = new Map();
-        const defaultKey = `${(classNameLabel || '').trim().toLowerCase()}|${(subjectNameLabel || '').trim().toLowerCase()}|${normalizeSlotName(targetAssessmentSlot) || ''}`;
+        const defaultKey = `${effectiveSession.toLowerCase()}|${effectiveTerm.toLowerCase()}|${(classNameLabel || '').trim().toLowerCase()}|${(subjectNameLabel || '').trim().toLowerCase()}|${normalizeSlotName(targetAssessmentSlot) || ''}`;
         obtainableCache.set(defaultKey, defaultObtainable);
 
         const reportData = [];
@@ -1882,12 +2453,27 @@ const handleExportReport = async (req, res, next) => {
             const firstNameTrim = String(row.first_name || '').trim();
             const classTierStream = row.class || classNameLabel;
 
-            const obtainable = await getCachedObtainableScore(obtainableCache, classTierStream, subjectNameLabel, row.question_order, targetAssessmentSlot) || defaultObtainable;
+            const obtainable = await getCachedObtainableScore(obtainableCache, classTierStream, subjectNameLabel, row.question_order, targetAssessmentSlot, effectiveSession, effectiveTerm) || defaultObtainable;
 
             const rawScore = (row.score !== null && row.score !== undefined) ? Number(row.score) : null;
             const statusLower = String(row.raw_status || '').toLowerCase();
-            const isSubmitted = statusLower === 'submitted' || statusLower === 'expired' || rawScore !== null;
             const isActive = statusLower === 'active' || statusLower === 'in_progress';
+            const enriched = examRetakeService.enrichBroadsheetRow({
+                session: effectiveSession,
+                term: effectiveTerm,
+                className: classTierStream,
+                subject: subjectNameLabel,
+                assessmentSlot: targetAssessmentSlot || 'welcome_test',
+                regNumber: row.reg_number,
+                dbScore: rawScore,
+                dbObtainable: obtainable,
+                dbStatus: (statusLower === 'submitted' || statusLower === 'expired' || rawScore !== null) ? 'submitted' : (statusLower || 'not_taken'),
+                dbSubmittedAt: row.login_time || null
+            });
+
+            const finalScore = enriched.officialScore !== null && enriched.officialScore !== undefined ? enriched.officialScore : rawScore;
+            const finalObtainable = enriched.officialTotal || obtainable;
+            const isSubmitted = statusLower === 'submitted' || statusLower === 'expired' || finalScore !== null;
 
             let statusText = 'Not Taken';
             if (isSubmitted) {
@@ -1896,8 +2482,8 @@ const handleExportReport = async (req, res, next) => {
                 statusText = 'In Progress';
             }
 
-            const pctVal = rawScore !== null ? Number(((rawScore / obtainable) * 100).toFixed(1)) : null;
-            const pctDecimal = rawScore !== null ? (rawScore / obtainable) : null;
+            const pctVal = finalScore !== null ? Number(((finalScore / finalObtainable) * 100).toFixed(1)) : null;
+            const pctDecimal = finalScore !== null ? (finalScore / finalObtainable) : null;
 
             const dateTimeStr = row.login_time ? new Date(row.login_time).toLocaleString('en-GB', {
                 year: 'numeric',
@@ -1916,9 +2502,10 @@ const handleExportReport = async (req, res, next) => {
                 first_name: firstNameTrim,
                 class_tier_stream: classTierStream,
                 subject: subjectNameLabel,
-                raw_score: rawScore, // numeric integer e.g. 4
-                obtainable: obtainable, // numeric integer e.g. 10
-                pct_decimal: pctDecimal, // numeric float e.g. 0.40
+                raw_score: finalScore,
+                obtainable: finalObtainable,
+                hasRetake: enriched.hasRetake,
+                pct_decimal: pctDecimal,
                 pct_val: pctVal, // numeric float e.g. 40.0
                 status: statusText,
                 date_time: dateTimeStr
@@ -1954,7 +2541,7 @@ const handleExportReport = async (req, res, next) => {
                 const candidateName = item.first_name
                     ? `${item.surname}, ${item.first_name.toUpperCase()}`
                     : item.surname;
-                const scoreDisplay = item.raw_score !== null ? `${item.raw_score}/${item.obtainable}` : 'Not Taken';
+                const scoreDisplay = item.raw_score !== null ? `${item.raw_score}/${item.obtainable}${item.hasRetake ? ' (R)' : ''}` : 'Not Taken';
                 const statusDisplay = item.status === 'Submitted' ? 'Submitted' : 'Absent';
 
                 csvLines.push([
@@ -2012,7 +2599,7 @@ const handleExportReport = async (req, res, next) => {
                 const candidateName = item.first_name
                     ? `${item.surname}, ${item.first_name.toUpperCase()}`
                     : item.surname;
-                const scoreDisplay = item.raw_score !== null ? `${item.raw_score}/${item.obtainable}` : 'Not Taken';
+                const scoreDisplay = item.raw_score !== null ? `${item.raw_score}/${item.obtainable}${item.hasRetake ? ' (R)' : ''}` : 'Not Taken';
                 const statusDisplay = item.status === 'Submitted' ? 'Submitted' : 'Absent';
 
                 const addedRow = worksheet.addRow({
@@ -3516,6 +4103,12 @@ const handleSaveCalculatorPolicy = (req, res) => {
             calculatorMode: rawMode,
             updatedBy: body.performed_by || 'ADMIN'
         });
+
+        try {
+            workstationLockStore.broadcastCalculatorPolicyUpdate(saved);
+        } catch (broadcastErr) {
+            console.warn('⚠️ [Calculator Policy SSE Broadcast Notice]:', broadcastErr.message);
+        }
 
         return res.status(200).json({
             success: true,

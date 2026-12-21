@@ -12,7 +12,9 @@ import {
   Award,
   Users,
   X,
-  Trash2
+  Trash2,
+  RotateCcw,
+  ShieldX
 } from 'lucide-react';
 import { useAcademicSession } from '../context/AcademicSessionContext';
 
@@ -42,6 +44,9 @@ export default function LiveResults({
   const [backendSubjects, setBackendSubjects] = useState([]);
   const [backendRoster, setBackendRoster] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [scopePolicy, setScopePolicy] = useState('best');
+  const [updatingPolicy, setUpdatingPolicy] = useState(false);
+  const [busyRetakeReg, setBusyRetakeReg] = useState(null);
 
   const getSlotDisplayName = (slot) => {
     switch (slot) {
@@ -152,6 +157,7 @@ export default function LiveResults({
         if (Array.isArray(data.subjects)) setBackendSubjects(data.subjects);
         if (Array.isArray(data.studentRoster)) setBackendRoster(data.studentRoster);
         setBackendQuestionCount(typeof data.question_count === 'number' ? data.question_count : (data.has_questions ? 1 : 0));
+        if (data.scopePolicy) setScopePolicy(data.scopePolicy);
       }
     } catch (err) {
       console.warn('Backend results fetch notice:', err);
@@ -160,7 +166,132 @@ export default function LiveResults({
     }
   };
 
+  const handleChangeScopePolicy = async (newPolicy) => {
+    if (!selectedClass || selectedClass === 'ALL' || !selectedSubject || !selectedSlot || selectedSlot === 'ALL') return;
+    setUpdatingPolicy(true);
+    try {
+      const res = await fetch('/api/admin/results/retake/policy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session: academicSession,
+          term: activeTerm,
+          class: selectedClass,
+          subject: selectedSubject,
+          assessment_slot: selectedSlot,
+          policy: newPolicy
+        })
+      });
+      const data = await res.json();
+      if (data && data.success) {
+        setScopePolicy(data.policy || newPolicy);
+        await fetchResults();
+        if (typeof onShowToast === 'function') {
+          onShowToast(data.message || `Official score policy set to "${newPolicy}".`, 'success');
+        }
+      } else if (typeof onShowToast === 'function') {
+        onShowToast(data?.message || 'Failed to update score policy.', 'error');
+      }
+    } catch (err) {
+      if (typeof onShowToast === 'function') {
+        onShowToast(`Error updating score policy: ${err.message}`, 'error');
+      }
+    } finally {
+      setUpdatingPolicy(false);
+    }
+  };
+
+  const handleGrantRetake = async (student, className, obtainableMark) => {
+    const regNo = student?.reg_number || student?.regNo;
+    const targetSlot = (selectedSlot && selectedSlot !== 'ALL') ? selectedSlot : (student?.assessment_slot || '');
+    const targetSubject = (selectedSubject && selectedSubject !== 'ALL') ? selectedSubject : (student?.subject || student?.assigned_subject || '');
+
+    if (!regNo || !targetSubject) return;
+    if (!targetSlot) {
+      if (typeof onShowToast === 'function') {
+        onShowToast('Select a specific assessment slot (1–4) before granting a retake.', 'warning');
+      }
+      return;
+    }
+    if (busyRetakeReg) return;
+
+    setBusyRetakeReg(regNo);
+    try {
+      const res = await fetch('/api/admin/results/retake/grant', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reg_number: regNo,
+          student_id: student.student_id || student.id,
+          class: student.class || className || selectedClass,
+          subject: targetSubject,
+          assessment_slot: targetSlot,
+          session: academicSession,
+          term: activeTerm,
+          score: student.firstSittingScore ?? student.score,
+          obtainable_score: obtainableMark,
+          submitted_at: student.submitted_at
+        })
+      });
+      const data = await res.json();
+      if (data && data.success) {
+        await fetchResults();
+        if (typeof onShowToast === 'function') {
+          onShowToast(data.message || `2nd Sitting / Retake granted for ${regNo}.`, data.alreadyPending ? 'info' : 'success');
+        }
+      } else if (typeof onShowToast === 'function') {
+        onShowToast(data?.message || 'Unable to grant retake.', 'error');
+      }
+    } catch (err) {
+      if (typeof onShowToast === 'function') {
+        onShowToast(`Error granting retake: ${err.message}`, 'error');
+      }
+    } finally {
+      setBusyRetakeReg(null);
+    }
+  };
+
+  const handleRevokeRetake = async (student) => {
+    const regNo = student?.reg_number || student?.regNo;
+    const targetSlot = (selectedSlot && selectedSlot !== 'ALL') ? selectedSlot : (student?.assessment_slot || '');
+    const targetSubject = (selectedSubject && selectedSubject !== 'ALL') ? selectedSubject : (student?.subject || student?.assigned_subject || '');
+
+    if (!regNo || !targetSubject || !targetSlot || busyRetakeReg) return;
+
+    setBusyRetakeReg(regNo);
+    try {
+      const res = await fetch('/api/admin/results/retake/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reg_number: regNo,
+          student_id: student.student_id || student.id,
+          subject: targetSubject,
+          assessment_slot: targetSlot,
+          session: academicSession,
+          term: activeTerm
+        })
+      });
+      const data = await res.json();
+      if (data && data.success) {
+        await fetchResults();
+        if (typeof onShowToast === 'function') {
+          onShowToast(data.message || `Retake revoked for ${regNo}.`, 'info');
+        }
+      } else if (typeof onShowToast === 'function') {
+        onShowToast(data?.message || 'Unable to revoke retake.', 'error');
+      }
+    } catch (err) {
+      if (typeof onShowToast === 'function') {
+        onShowToast(`Error revoking retake: ${err.message}`, 'error');
+      }
+    } finally {
+      setBusyRetakeReg(null);
+    }
+  };
+
   useEffect(() => {
+    setActivePrintPayload(null);
     fetchResults();
   }, [selectedClass, selectedSubject, selectedSlot, academicSession, activeTerm]);
 
@@ -308,7 +439,8 @@ export default function LiveResults({
   const fetchSummaryReport = async (cls, subj, slot = selectedSlot) => {
     try {
       const slotParam = slot ? `&assessment_slot=${encodeURIComponent(slot)}` : '';
-      const res = await fetch(`/api/admin/reports/class-subject-summary?class=${encodeURIComponent(cls)}&subject=${encodeURIComponent(subj)}${slotParam}`);
+      const sessionQuery = `&session=${encodeURIComponent(academicSession)}&term=${encodeURIComponent(activeTerm)}`;
+      const res = await fetch(`/api/admin/reports/class-subject-summary?class=${encodeURIComponent(cls)}&subject=${encodeURIComponent(subj)}${slotParam}${sessionQuery}`);
       const data = await res.json();
       if (data.success && data.candidates) {
         return {
@@ -323,7 +455,7 @@ export default function LiveResults({
   };
 
   const triggerPrintWithDelay = (payload) => {
-    setActivePrintPayload(payload);
+    setActivePrintPayload({ ...payload, printedAt: new Date().toISOString() });
     requestAnimationFrame(() => {
       setTimeout(() => {
         setIsPreparingPrint(false);
@@ -350,7 +482,8 @@ export default function LiveResults({
 
     // Availability Guard: Check if valid student submissions exist
     try {
-      const availRes = await fetch(`/api/admin/reports/check-availability?class=${encodeURIComponent(targetClass)}&subject=${encodeURIComponent(targetSub)}`);
+      const slotParam = selectedSlot && selectedSlot !== 'ALL' ? `&assessment_slot=${encodeURIComponent(selectedSlot)}` : '';
+      const availRes = await fetch(`/api/admin/reports/check-availability?class=${encodeURIComponent(targetClass)}&subject=${encodeURIComponent(targetSub)}${slotParam}&session=${encodeURIComponent(academicSession)}&term=${encodeURIComponent(activeTerm)}`);
       const availData = await availRes.json();
       if (!availData.success || !availData.has_results || availData.submissions_count === 0) {
         if (onShowToast) {
@@ -408,7 +541,8 @@ export default function LiveResults({
 
     // Availability Guard for modal subject selection
     try {
-      const availRes = await fetch(`/api/admin/reports/check-availability?class=${encodeURIComponent(printTargetClass)}&subject=${encodeURIComponent(printTargetSubject)}`);
+      const slotParam = selectedSlot && selectedSlot !== 'ALL' ? `&assessment_slot=${encodeURIComponent(selectedSlot)}` : '';
+      const availRes = await fetch(`/api/admin/reports/check-availability?class=${encodeURIComponent(printTargetClass)}&subject=${encodeURIComponent(printTargetSubject)}${slotParam}&session=${encodeURIComponent(academicSession)}&term=${encodeURIComponent(activeTerm)}`);
       const availData = await availRes.json();
       if (!availData.success || !availData.has_results || availData.submissions_count === 0) {
         if (onShowToast) {
@@ -466,6 +600,14 @@ export default function LiveResults({
   const printSubject = activePrintPayload?.subject || (selectedSubject !== 'ALL' ? selectedSubject : 'Mathematics');
   const printMetadata = activePrintPayload?.metadata || null;
   const printRoster = activePrintPayload?.roster || filteredRoster;
+
+  const printTimestamp = useMemo(() => {
+    const d = activePrintPayload?.printedAt ? new Date(activePrintPayload.printedAt) : new Date();
+    return {
+      date: d.toLocaleDateString('en-GB'),
+      time: d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }),
+    };
+  }, [activePrintPayload?.printedAt]);
 
   // Dynamic total questions / obtainable marks denominator for printable score sheet
   const printMaxMarks = useMemo(() => {
@@ -693,7 +835,7 @@ export default function LiveResults({
           Object.entries(groupedByClass).map(([className, roster]) => {
             const totalInClass = roster.length;
             const submittedCount = roster.filter((r) => r.status === 'submitted' || r.score !== null).length;
-            const activeCount = roster.filter((r) => r.status === 'active').length;
+            const activeCount = roster.filter((r) => r.status === 'active' || r.status === 'retake_in_progress' || r.retakeInProgress).length;
 
             return (
               <div
@@ -701,7 +843,7 @@ export default function LiveResults({
                 className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-darkBorder rounded-2xl p-6 space-y-4 shadow-xs dark:shadow-xl transition-colors"
               >
                 {/* Class Header Bar */}
-                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-darkBorder">
+                <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-darkBorder">
                   <div>
                     <div className="flex items-center space-x-3">
                       <span className="px-3 py-1 bg-brand/15 text-brand font-black text-sm rounded-lg border border-brand/30">
@@ -714,13 +856,37 @@ export default function LiveResults({
                     </p>
                   </div>
 
-                  <button
-                    onClick={() => handleInitiatePrint(className)}
-                    className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold border border-slate-200 dark:border-darkBorder flex items-center space-x-2 transition-all cursor-pointer shadow-xs"
-                  >
-                    <Printer className="w-4 h-4 text-brand" />
-                    <span>Print {className} Sheet</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {selectedSlot && selectedSlot !== 'ALL' ? (
+                      <div className="flex items-center gap-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-darkBorder rounded-xl px-3 py-1.5">
+                        <Award className="w-3.5 h-3.5 text-brand shrink-0" />
+                        <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 whitespace-nowrap">Official Score:</span>
+                        <select
+                          value={scopePolicy}
+                          onChange={(e) => handleChangeScopePolicy(e.target.value)}
+                          disabled={updatingPolicy}
+                          className="bg-transparent text-xs font-extrabold text-slate-900 dark:text-white focus:outline-none cursor-pointer disabled:opacity-50"
+                          title="Choose which sitting reflects as the official score on the broadsheet and printout"
+                        >
+                          <option value="best" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">Best Score (Default)</option>
+                          <option value="latest" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">Latest Sitting</option>
+                          <option value="first" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">1st Sitting</option>
+                        </select>
+                      </div>
+                    ) : (
+                      <span className="text-[11px] font-semibold text-slate-400 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-darkBorder rounded-xl px-3 py-1.5">
+                        Select a specific slot to set batch Official Score policy
+                      </span>
+                    )}
+
+                    <button
+                      onClick={() => handleInitiatePrint(className)}
+                      className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold border border-slate-200 dark:border-darkBorder flex items-center space-x-2 transition-all cursor-pointer shadow-xs"
+                    >
+                      <Printer className="w-4 h-4 text-brand" />
+                      <span>Print {className} Sheet</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Candidates Table */}
@@ -733,11 +899,15 @@ export default function LiveResults({
                         <th className="px-4 py-3">Candidate Name</th>
                         <th className="px-4 py-3">Assigned Subject</th>
                         <th className="px-4 py-3 text-center">Status</th>
-                        <th className="px-4 py-3 text-right">Score</th>
+                        <th className="px-4 py-3 text-right">Official Score</th>
+                        <th className="px-4 py-3 text-right w-40">Retake / 2nd Sitting</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-darkBorder/60 text-slate-800 dark:text-slate-200">
                       {roster.map((student, idx) => {
+                        const regNo = student.reg_number || student.regNo;
+                        const isRetakeActive = Boolean(student.retakeInProgress || student.status === 'retake_in_progress');
+                        const isRetakeReady = Boolean(student.retakeAllowed && !isRetakeActive);
                         const isSubmitted = student.status === 'submitted' || student.score !== null;
                         const isActive = student.status === 'active';
                         const scoreVal = student.score !== null && student.score !== undefined ? student.score : null;
@@ -745,6 +915,9 @@ export default function LiveResults({
                           ? (roster.find(r => r.obtainable_score || r.total_marks || r.total_questions)?.obtainable_score || roster.find(r => r.obtainable_score || r.total_marks || r.total_questions)?.total_marks || roster.find(r => r.obtainable_score || r.total_questions)?.total_questions)
                           : (backendQuestionCount && backendQuestionCount > 0 ? backendQuestionCount : 10);
                         const obtainableMark = student.obtainable_score || student.total_marks || student.total_questions || defaultScreenObtainable;
+                        const hasMultipleSittings = Boolean(student.hasRetake && Array.isArray(student.sittings) && student.sittings.length > 1);
+                        const isBusyRow = busyRetakeReg === regNo;
+                        const canRetakeSlot = Boolean((selectedSlot && selectedSlot !== 'ALL') || student.assessment_slot);
 
                         return (
                           <tr key={student.id || idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
@@ -752,36 +925,108 @@ export default function LiveResults({
                               {idx + 1}
                             </td>
                             <td className="px-4 py-3 font-mono font-bold text-slate-700 dark:text-slate-300">
-                              {student.reg_number || student.regNo}
+                              {regNo}
                             </td>
                             <td className="px-4 py-3 font-extrabold text-slate-900 dark:text-slate-100">
                               {student.surname ? `${student.surname}, ${student.first_name || ''}` : student.name}
                             </td>
                             <td className="px-4 py-3 font-semibold text-slate-600 dark:text-slate-400">
                               {selectedSubject || student.subject || student.assigned_subject || 'Mathematics'}
-                            </td>
-                            <td className="px-4 py-3 text-center">
-                              {isSubmitted ? (
-                                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/30">
-                                  <CheckCircle2 className="w-3 h-3 mr-1" /> Submitted
-                                </span>
-                              ) : isActive ? (
-                                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30">
-                                  <Clock className="w-3 h-3 mr-1" /> Active
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
-                                  Not Taken
+                              {selectedSlot === 'ALL' && student.assessment_slot && (
+                                <span className="block text-[10px] text-slate-400 font-normal">
+                                  {getSlotDisplayName(student.assessment_slot)}
                                 </span>
                               )}
                             </td>
+                            <td className="px-4 py-3 text-center">
+                              <div className="inline-flex flex-col items-center gap-1">
+                                {isRetakeActive ? (
+                                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30">
+                                    <Clock className="w-3 h-3 mr-1" /> 2nd Sitting Active
+                                  </span>
+                                ) : isSubmitted ? (
+                                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/30">
+                                    <CheckCircle2 className="w-3 h-3 mr-1" /> Submitted
+                                  </span>
+                                ) : isActive ? (
+                                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-500/30">
+                                    <Clock className="w-3 h-3 mr-1" /> Active
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
+                                    Not Taken
+                                  </span>
+                                )}
+                                {isRetakeReady && (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-orange-50 dark:bg-orange-500/15 text-orange-600 dark:text-orange-400 border border-orange-200 dark:border-orange-500/30">
+                                    Retake Ready
+                                  </span>
+                                )}
+                              </div>
+                            </td>
                             <td className="px-4 py-3 text-right font-black text-sm">
                               {scoreVal !== null ? (
-                                <span className="text-emerald-600 dark:text-emerald-400">
-                                  {scoreVal} / {obtainableMark} <span className="text-xs text-slate-400 font-normal">({Math.round((scoreVal / obtainableMark) * 100)}%)</span>
-                                </span>
+                                <div className="inline-flex flex-col items-end gap-1">
+                                  <div className="flex items-center gap-1.5">
+                                    {hasMultipleSittings && (
+                                      <span className="px-1.5 py-0.5 rounded bg-brand/15 text-brand text-[9px] font-extrabold uppercase border border-brand/25">
+                                        Official
+                                      </span>
+                                    )}
+                                    <span className="text-emerald-600 dark:text-emerald-400">
+                                      {scoreVal} / {obtainableMark} <span className="text-xs text-slate-400 font-normal">({Math.round((scoreVal / obtainableMark) * 100)}%)</span>
+                                    </span>
+                                  </div>
+                                  {hasMultipleSittings && (
+                                    <div className="flex flex-wrap justify-end gap-1">
+                                      {student.sittings.map((sit) => {
+                                        const sitNum = sit.sittingNumber;
+                                        const isSelectedOfficial = student.selectedSittingNumber === sitNum;
+                                        const sitTotal = sit.obtainableMarks || sit.totalQuestions || obtainableMark;
+                                        return (
+                                          <span
+                                            key={sitNum}
+                                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                                              isSelectedOfficial
+                                                ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-extrabold border border-emerald-200 dark:border-emerald-500/30'
+                                                : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-semibold border border-slate-200 dark:border-slate-700'
+                                            }`}
+                                          >
+                                            {sitNum === 1 ? '1st' : sitNum === 2 ? '2nd' : `${sitNum}th`}: {sit.score}/{sitTotal}
+                                          </span>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
                               ) : (
                                 <span className="text-slate-400 italic">N/A</span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              {isRetakeActive || isRetakeReady ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRevokeRetake(student)}
+                                  disabled={isBusyRow}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/15 dark:hover:bg-rose-500/25 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-500/30 text-[11px] font-bold transition cursor-pointer disabled:opacity-50"
+                                >
+                                  <ShieldX className="w-3.5 h-3.5" />
+                                  <span>{isBusyRow ? 'Working...' : (isRetakeActive ? 'Cancel Retake' : 'Revoke Retake')}</span>
+                                </button>
+                              ) : isSubmitted ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleGrantRetake(student, className, obtainableMark)}
+                                  disabled={isBusyRow || !canRetakeSlot}
+                                  title={canRetakeSlot ? 'Allow candidate to sit this paper again (Sitting 1 preserved)' : 'Select a specific slot filter first'}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-orange-50 hover:bg-orange-100 dark:bg-orange-500/15 dark:hover:bg-orange-500/25 text-orange-600 dark:text-orange-400 border border-orange-200 dark:border-orange-500/30 text-[11px] font-bold transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  <span>{isBusyRow ? 'Granting...' : 'Grant Retake'}</span>
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">—</span>
                               )}
                             </td>
                           </tr>
@@ -862,9 +1107,9 @@ export default function LiveResults({
       )}
 
       {/* Strictly Isolated Dedicated Printable Score Sheet (Targeted by CSS @media print rules) */}
-      <div id="cbt-print-container" className="printable-score-sheet hidden print:block bg-white text-black p-6 font-sans">
+      <div id="cbt-print-container" className="printable-score-sheet hidden print:block bg-white text-black font-sans">
         {/* Official Header */}
-        <div className="border-b-2 border-black pb-4 mb-4 text-center">
+        <div className="border-b-2 border-black pb-3 mb-3 text-center">
           <div className="flex items-center justify-center space-x-4 mb-2">
             <img
               src="school_logo.jpg"
@@ -875,17 +1120,18 @@ export default function LiveResults({
               <h1 className="text-2xl font-black uppercase text-black tracking-wide leading-none">
                 Anthony White Bridge Academy - Official CBT Performance Score Sheet
               </h1>
-              <p className="text-xs font-extrabold uppercase text-slate-800 tracking-widest mt-1">
-                Class: <span className="font-mono text-black">{printMetadata?.class_name || printClass || selectedClass}</span> | Subject: <span className="font-mono text-black">{printMetadata?.subject_name || printSubject || selectedSubject}</span> | Date: <span className="font-mono text-black">{new Date().toLocaleDateString('en-GB')}</span> | Total Enrolled: <span className="font-mono text-black">{printMetadata?.total_candidates || printRoster.length}</span> | Completed: <span className="font-mono text-black">{printMetadata?.submissions_count !== undefined ? printMetadata.submissions_count : printRoster.filter(r => r.raw_score !== null || r.status === 'Submitted' || r.status === 'submitted').length}</span>
+              <p className="text-xs font-extrabold uppercase text-slate-800 tracking-widest mt-1.5">
+                Class: <span className="font-mono text-black">{printMetadata?.class_name || printClass || selectedClass}</span> | Subject: <span className="font-mono text-black">{printMetadata?.subject_name || printSubject || selectedSubject}</span> | Date: <span className="font-mono text-black">{printTimestamp.date}</span> | Printed at: <span className="font-mono text-black">{printTimestamp.time}</span>
               </p>
             </div>
           </div>
 
-          <div className="grid grid-cols-7 gap-2 text-xs font-bold text-black border border-black p-2.5 bg-slate-50 mt-3 text-left">
+          <div className="grid grid-cols-4 gap-2 text-xs font-bold text-black border border-black p-2.5 bg-slate-50 mt-2.5 text-left">
             <div>Class/Arm: <span className="font-black text-sm">{printMetadata?.class_name || printClass || selectedClass}</span></div>
             <div>Subject Name: <span className="font-black text-sm">{printMetadata?.subject_name || printSubject || selectedSubject}</span></div>
             <div>Academic Session: <span className="font-black">{printMetadata?.academic_session || academicSession}</span></div>
-            <div>Term: <span className="font-black">{printMetadata?.academic_term || activeTerm}</span></div>
+            <div>Term: <span className="font-black uppercase">{printMetadata?.academic_term || activeTerm}</span></div>
+            <div>Assessment Slot: <span className="font-black">{getSlotDisplayName(printMetadata?.assessment_slot && printMetadata.assessment_slot !== 'ALL' ? printMetadata.assessment_slot : (selectedSlot || 'ALL'))}</span></div>
             <div>Total Candidates: <span className="font-black">{printMetadata?.total_candidates || printRoster.length}</span></div>
             <div>Submissions Count: <span className="font-black">{printMetadata?.submissions_count !== undefined ? printMetadata.submissions_count : printRoster.filter(r => r.raw_score !== null || r.status === 'Submitted' || r.status === 'submitted').length}</span></div>
             <div>Total Marks: <span className="font-black">{printMaxMarks}</span></div>
@@ -919,7 +1165,8 @@ export default function LiveResults({
                 candidateName = surnameUpper;
               }
               const regNo = student.registration_no || student.reg_number || student.regNo;
-              const scoreDisplay = score !== null ? `${score}/${obtainable}` : 'Not Taken';
+              const retakeSuffix = student.hasRetake ? ' (R)' : '';
+              const scoreDisplay = score !== null ? `${score}/${obtainable}${retakeSuffix}` : 'Not Taken';
 
               return (
                 <tr key={student.id || idx} className="border-b border-black">
@@ -940,16 +1187,23 @@ export default function LiveResults({
           </tbody>
         </table>
 
+        {/* Optional Retake Legend */}
+        {printRoster.some((r) => r.hasRetake) && (
+          <p className="text-[10px] font-bold text-slate-700 mt-2">
+            * (R) denotes resolved Official Score after 2nd Sitting / Retake ({(printMetadata?.official_policy || scopePolicy || 'best').toUpperCase()} policy).
+          </p>
+        )}
+
         {/* Official Signatures Footer */}
-        <div className="grid grid-cols-2 gap-12 pt-12 mt-8 border-t-2 border-black text-xs font-bold">
+        <div className="grid grid-cols-2 gap-12 pt-8 mt-6 border-t-2 border-black text-xs font-bold break-inside-avoid">
           <div>
             <p className="uppercase text-slate-900">Form Teacher / Examination Invigilator:</p>
-            <div className="border-b-2 border-black mt-10 w-64"></div>
+            <div className="border-b-2 border-black mt-8 w-64"></div>
             <p className="text-[10px] text-slate-600 mt-1">Signature & Date</p>
           </div>
           <div className="text-right">
             <p className="uppercase text-slate-900">Principal / CBE Administrator:</p>
-            <div className="border-b-2 border-black mt-10 w-64 ml-auto"></div>
+            <div className="border-b-2 border-black mt-8 w-64 ml-auto"></div>
             <p className="text-[10px] text-slate-600 mt-1">Signature & Stamp</p>
           </div>
         </div>
